@@ -360,7 +360,15 @@ def parse_args():
                          "physical page (ctid) ranges, one per worker. Combinable with "
                          "--batch-size (each worker batches its own share) and --verify (one "
                          "shared consumer per format; each worker's decoded reference rows are "
-                         "merged before comparing).")
+                         "merged before comparing). Don't push this past roughly the host's own "
+                         "logical core count: each worker is a Postgres backend connection, and "
+                         "pgnats gives each backend its own small tokio runtime (see pgnats's "
+                         "own src/ctx.rs) - past the core count that's pure thread oversubscription "
+                         "with no upside. Measured directly on a 24-logical-core host (batched, "
+                         "115M-row NYSE table): --workers 24 (mean 12.78M rows/s across 2 "
+                         "reversed-order trials) was AT LEAST as fast as --workers 64 (mean 11.51M "
+                         "rows/s across 5 trials, with more variance including a slower outlier) - "
+                         "going past the core count bought nothing and added risk, not headroom.")
     p.add_argument("--target-rate", type=float, default=None,
                     help="Cap the AGGREGATE publish rate at N rows/sec instead of publishing as "
                          "fast as --workers can go (opt-in, default: off = today's unthrottled "

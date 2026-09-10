@@ -26,10 +26,23 @@ pub struct Context {
 // connection throughput dropped ~9x - because nothing then drives the
 // async-nats client's write/flush loop between our synchronous
 // block_on() calls, so each publish() effectively pays a full
-// synchronous flush. A small fixed worker_threads(2) keeps that
+// synchronous flush. A small fixed worker_threads(N) keeps that
 // background-thread-driven reactor behavior (so throughput is unaffected
-// at low concurrency) while still cutting the oversubscription drastically
-// at high connection counts.
+// at low concurrency) while still cutting the oversubscription at high
+// connection counts.
+//
+// Lowering to worker_threads(1) was tried and REJECTED (2026-09-10), not
+// just left alone: `nats_publish_from_sql.py --source-table
+// nyse_bench_snapshot_price_exchange --batch-size 500 --workers 64`
+// (the same config the pub_workers=24+ plateau was found on - see
+// pgnats-publish-throughput memory) showed no measurable difference
+// between worker_threads(1) and (2) once run-order drift was controlled
+// for: two trials each, in REVERSED order (2,1,1,2), gave a monotonically
+// INCREASING sequence regardless of which config ran (11.31M -> 11.92M ->
+// 12.58M -> 12.77M rows/s) - the apparent per-pair gap flips sign between
+// the two pairs, meaning it's pure warm-up/cache drift (the same
+// run-order confound this project's own benchmark methodology already
+// documents elsewhere), not a real worker_threads effect. Kept at 2.
 #[allow(clippy::expect_used)]
 fn create_context() -> Context {
     Context {
