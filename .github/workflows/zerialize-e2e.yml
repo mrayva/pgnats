@@ -159,9 +159,9 @@ jobs:
           sudo apt-get install -y -V libarrow-dev
 
       - name: Set up vcpkg
-        uses: lukka/run-vcpkg@v11.6
+        uses: lukka/run-vcpkg@v11.7
         with:
-          vcpkgGitCommitId: f87344cac03158cbf1467264565f1fd36b382a24
+          vcpkgGitCommitId: c3d02286b1bb3372a9fd90d7334029d16ad39901
 
       - name: Build nats_tool
         working-directory: nats_asio
