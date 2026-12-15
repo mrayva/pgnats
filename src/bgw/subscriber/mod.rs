@@ -6,11 +6,7 @@ pub mod message;
 pub mod pg_api;
 pub(crate) use nats::NatsConnectionState;
 
-use std::{
-    cell::Cell,
-    sync::Arc,
-    time::Instant,
-};
+use std::{cell::Cell, sync::Arc, time::Instant};
 
 use pgrx::{
     bgworkers::{BackgroundWorker, SignalWakeFlags},
@@ -30,7 +26,7 @@ use crate::{
         ring_queue::RingQueue,
         subscriber::{
             channel::{
-                WorkerChannels, CALLBACK_BATCH_SIZE, CALLBACK_BATCH_TIME_SLICE_MS,
+                WakeReceiver, WorkerChannels, CALLBACK_BATCH_SIZE, CALLBACK_BATCH_TIME_SLICE_MS,
                 OUTER_SERVICE_BUDGET_MS,
             },
             context::SubscriberContext,
@@ -177,11 +173,15 @@ fn background_worker_subscriber_main_internal<const N: usize>(
             anyhow::anyhow!("Failed to initialize Tokio runtime in subscriber: {err}")
         })?;
 
-    let (channels, receivers) = WorkerChannels::new();
+    let (channels, mut receivers) = WorkerChannels::new(crate::guc::subscription_queue_bytes())
+        .map_err(|err| anyhow::anyhow!("Failed to create subscriber wake-up socket: {err}"))?;
 
     let config = BackgroundWorker::transaction(|| fetch_config(fdw_extension_name));
 
-    let nats = rt.block_on(NatsConnectionState::new(&config.nats_opt))?;
+    let nats = rt.block_on(NatsConnectionState::new(
+        &config.nats_opt,
+        channels.metrics().clone(),
+    ))?;
 
     let mut ctx = SubscriberContext::new(rt, channels.clone(), nats, config);
     if let Err(err) = ctx.send_notification() {
@@ -212,7 +212,22 @@ fn background_worker_subscriber_main_internal<const N: usize>(
 
     let mut last_dropped = 0u64;
 
-    'bg_loop: while BackgroundWorker::wait_latch(Some(std::time::Duration::from_secs(1))) {
+    // Sleep until there is work: the latch (launcher shm_mq, signals), a NATS
+    // task enqueueing (wake socket), or the 1 s tick for periodic checks. If
+    // the last pass stopped with callbacks still queued (outer budget spent),
+    // don't sleep at all.
+    'bg_loop: while wait_for_work(
+        &receivers.wake,
+        if receivers.callback_depth() > 0 {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_secs(1)
+        },
+    ) {
+        // Consume wake-ups before draining, so anything enqueued after the
+        // drain wakes the next wait.
+        receivers.wake.reset();
+
         let status = check_extension_status(fdw_extension_name);
 
         match status {
@@ -308,7 +323,8 @@ fn background_worker_subscriber_main_internal<const N: usize>(
         if dropped != last_dropped {
             warn!(
                 context = db_name,
-                "Dropped {} callback(s): bounded callback lane full (Core NATS is at-most-once)",
+                "Dropped {} callback message(s) in total: the callback queue (or a NATS subscription buffer) was full \
+                 (raise pgnats.subscription_queue_size, or make callbacks faster)",
                 dropped
             );
             last_dropped = dropped;
@@ -495,4 +511,32 @@ fn check_extension_status(fdw_extension_name: &str) -> ExtensionStatus {
     } else {
         ExtensionStatus::NoExtension
     }
+}
+
+/// Wait for work like `BackgroundWorker::wait_latch`, but also wake when the
+/// NATS tasks signal the wake socket. Returns `false` when the worker should
+/// exit (SIGTERM or postmaster death).
+fn wait_for_work(wake: &WakeReceiver, timeout: std::time::Duration) -> bool {
+    let timeout_ms =
+        std::ffi::c_long::try_from(timeout.as_millis()).unwrap_or(std::ffi::c_long::MAX);
+    // SAFETY: called on the worker's main thread; `MyLatch` is this process's
+    // latch and `wake.fd()` is an open socket owned by `wake` for the call.
+    let rc = unsafe {
+        let rc = sys::WaitLatchOrSocket(
+            sys::MyLatch,
+            (sys::WL_LATCH_SET
+                | sys::WL_TIMEOUT
+                | sys::WL_SOCKET_READABLE
+                | sys::WL_POSTMASTER_DEATH) as i32,
+            wake.fd(),
+            timeout_ms,
+            sys::PG_WAIT_EXTENSION,
+        );
+        sys::ResetLatch(sys::MyLatch);
+        sys::CHECK_FOR_INTERRUPTS!();
+        rc
+    };
+
+    let postmaster_died = (rc & sys::WL_POSTMASTER_DEATH as i32) != 0;
+    !BackgroundWorker::sigterm_received() && !postmaster_died
 }

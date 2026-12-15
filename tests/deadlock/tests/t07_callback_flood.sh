@@ -8,9 +8,10 @@
 #
 # Deterministic: publish a large burst to a slow callback, then subscribe a new
 # subject and require it to be *installed* (worker-side) within a deadline. The
-# bounded callback lane must also keep the worker's RSS growth over the flood
-# below a bound tied to lane capacity × message size (Core NATS is at-most-once;
-# excess messages are dropped, not buffered).
+# byte-bounded callback queue (pgnats.subscription_queue_size, set to 4MB here)
+# must also keep the worker's RSS growth over the flood below a bound tied to
+# that size (Core NATS is at-most-once; excess messages are dropped, not
+# buffered).
 #
 # Pre-fix v2.1.0: the control subscribe is processed only after the whole
 #                  callback backlog (FIFO) — it misses the deadline (HANG), and
@@ -25,21 +26,22 @@ TEST_NAME="t07_callback_flood"
 FLOOD="${FLOOD:-2000}"
 DEADLINE="${DEADLINE:-15}"
 
-# Bounded callback lane capacity; must match CALLBACK_CHANNEL_CAPACITY in
-# src/bgw/subscriber/channel.rs. The flood payload is sized so the whole
-# backlog (FLOOD × MSG_SIZE) is far larger than the bounded lane, while the
-# bounded lane's worst-case footprint stays small and measurable.
-CHANNEL_CAPACITY=256
+# Callback queue size for this test (pgnats.subscription_queue_size, kB). The
+# flood payload is sized so the whole backlog (FLOOD × MSG_SIZE ≈ 32MB) is far
+# larger than the queue, while the queue's worst-case footprint stays small and
+# measurable.
+QUEUE_KB=4096
 MSG_SIZE=16384  # bytes per flood payload
 
-# RSS growth bound (kB): 4x the bounded lane's worst case (capacity × message
-# size ≈ 4MB), for Arc/subject/NATS-client/allocator overhead. The unbounded
-# pre-fix lane would hold the whole ~FLOOD × MSG_SIZE ≈ 32MB backlog and blow
-# this bound.
-RSS_BOUND_KB=$(( CHANNEL_CAPACITY * MSG_SIZE * 4 / 1024 ))
+# RSS growth bound (kB): 4x the queue's worst case, for Arc/subject/NATS-client/
+# allocator overhead. An unbounded queue would hold the whole ~32MB backlog and
+# blow this bound.
+RSS_BOUND_KB=$(( QUEUE_KB * 4 ))
 
 start_cluster
 trap 'stop_cluster' EXIT
+# Read by the subscriber worker when it starts, which setup_extension triggers.
+psql_run -c "ALTER SYSTEM SET pgnats.subscription_queue_size = '${QUEUE_KB}kB';" -c "SELECT pg_reload_conf();" >/dev/null
 setup_extension
 
 psql_run <<'SQL' >/dev/null
@@ -59,7 +61,7 @@ rss_before="$(awk '/VmRSS/{print $2}' "/proc/$WORKER_PID/status" 2>/dev/null || 
 log "worker $WORKER_PID RSS before flood: ${rss_before} kB"
 
 # Burst publish; the worker processes callbacks at ~100/s (pg_sleep 10ms), so
-# the bounded lane fills and the excess is dropped (at-most-once).
+# the queue fills and the excess is dropped (at-most-once).
 psql_run -c "SELECT nats_publish_text('flood.sub', repeat('x', $MSG_SIZE) || i::text) FROM generate_series(1, $FLOOD) AS i;" >/dev/null &
 FLOOD_PID=$!
 

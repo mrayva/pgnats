@@ -59,6 +59,26 @@ follows: `<= 0` is rejected, values above the cap are clamped down to it, and a
 > publish or flush while the server is unreachable) within about 50 ms. The cap
 > above still bounds how long a request waits when nobody cancels it.
 
+## Subscription callback queue
+
+Each database's subscriber worker runs callbacks one at a time, as soon as
+messages arrive. Messages that arrive faster than the callbacks run wait in a
+queue whose memory is capped:
+
+| GUC | Default | Meaning |
+|---|---|---|
+| `pgnats.subscription_queue_size` | `256MB` | Memory for messages waiting for their callbacks, per worker (payload plus 64 bytes each) |
+
+A message that would exceed the cap is dropped (Core NATS is at-most-once), and
+the worker logs how many were dropped. Set it in `postgresql.conf` or with
+`ALTER SYSTEM`; a worker reads it when it starts.
+
+```sql
+ALTER SYSTEM SET pgnats.subscription_queue_size = '1GB';
+SELECT pg_reload_conf();
+```
+
+
 ## Notification payload example
 
 ```json

@@ -25,6 +25,20 @@ additions (fork 1.1.1 to 1.1.5 below; those fork releases branched off upstream 
   statement, after any catalog change in the transaction, and whenever the current role
   changes, so a `REVOKE` committed by another session applies from this session's next
   statement rather than in the middle of a running one.
+* Subscriptions no longer drop messages in bursts, and deliver them in milliseconds.
+  Upstream 2.2.0 capped the worker's callback queue at 256 messages, while the worker
+  slept up to 1 s between rounds and nothing woke it when a message arrived; a burst of
+  1,000 delivered 256. The fork before this merge had no cap, but also the 1 s sleep.
+  Now the worker wakes on each arrival, and the queue is capped by memory instead,
+  `pgnats.subscription_queue_size` (default 256MB per worker), which still bounds
+  memory under a flood (upstream finding C) for any message size. Measured against fork
+  1.1.5 on bursts up to 1,000,000 messages: no losses for either, about the same or
+  higher throughput, and median latency 4 ms instead of 520 ms.
+* Check a callback's owner and schema once per function, not once per message.
+  Upstream 2.2.0 ran two catalog queries for every message, which made callbacks about
+  20x slower (about 2,600/s instead of 53,000/s). The result is cached and cleared by
+  PostgreSQL's catalog invalidation whenever a function, schema, role or database
+  changes, so an owner or superuser change still applies from the next message.
 * Queue a configuration change that arrives while a database's subscriber worker is
   still starting (the fork's 1.1.x launcher fix), on top of upstream's pending-control
   queue, which covered subscribe/unsubscribe only.

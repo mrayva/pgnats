@@ -1,4 +1,9 @@
-use pgrx::{PgSqlErrorCode, PgTryBuilder, Spi};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
+
+use pgrx::{pg_guard, pg_sys, PgSqlErrorCode, PgTryBuilder, Spi};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,21 +112,102 @@ pub fn delete_subject_callback(
     .execute()
 }
 
+// Verified callbacks: subscription text -> quoted `schema.function` that passed
+// `resolve_bytea_name`. Resolving runs two catalog queries; doing that for
+// every message made callbacks ~20x slower than before the security checks.
+//
+// Any change to pg_proc, pg_namespace, pg_authid or pg_database (owner,
+// superuser flag, rename, drop, a new function that could shadow the name)
+// bumps CATALOG_GENERATION through a syscache invalidation callback, and a
+// stale generation empties the cache. Each callback runs in its own
+// transaction, and starting a transaction applies pending invalidations, so a
+// committed change is seen before the next callback runs: the same guarantee
+// as re-checking every time.
+thread_local! {
+    static RESOLVED_CALLBACKS: RefCell<(u64, HashMap<String, String>)> =
+        RefCell::new((0, HashMap::new()));
+    static CATALOG_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static INVALIDATION_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn bump_catalog_generation(
+    _arg: pg_sys::Datum,
+    _cacheid: std::ffi::c_int,
+    _hashvalue: u32,
+) {
+    // Never fails and never borrows the cache, so no invalidation is lost.
+    let _ = CATALOG_GENERATION.try_with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+fn register_catalog_invalidation() {
+    if INVALIDATION_REGISTERED.get() {
+        return;
+    }
+    for cache_id in [
+        pg_sys::SysCacheIdentifier::PROCOID,
+        pg_sys::SysCacheIdentifier::NAMESPACEOID,
+        pg_sys::SysCacheIdentifier::AUTHOID,
+        pg_sys::SysCacheIdentifier::DATABASEOID,
+    ] {
+        // SAFETY: called on the worker's main thread; the callback is a
+        // `'static` function that only updates a thread-local counter.
+        unsafe {
+            pg_sys::CacheRegisterSyscacheCallback(
+                cache_id as i32,
+                Some(bump_catalog_generation),
+                pg_sys::Datum::from(0),
+            );
+        }
+    }
+    INVALIDATION_REGISTERED.set(true);
+}
+
+fn cached_callback_name(callback: &str) -> Option<String> {
+    let generation = CATALOG_GENERATION.get();
+    RESOLVED_CALLBACKS.with_borrow_mut(|(cached_generation, names)| {
+        if *cached_generation != generation {
+            names.clear();
+            *cached_generation = generation;
+        }
+        names.get(callback).cloned()
+    })
+}
+
+fn remember_callback_name(callback: &str, name: &str, generation: u64) {
+    RESOLVED_CALLBACKS.with_borrow_mut(|(cached_generation, names)| {
+        // Only keep it if no invalidation arrived while it was being resolved.
+        if *cached_generation == generation && CATALOG_GENERATION.get() == generation {
+            names.insert(callback.to_string(), name.to_string());
+        }
+    });
+}
+
 pub fn call_function(callback: &str, data: &[u8]) -> Result<(), CallError> {
     PgTryBuilder::new(|| {
         Spi::connect_mut(|client| {
-            // Resolve text as a PostgreSQL function signature, never as SQL.
-            // Recheck ownership for persisted subscriptions and owner changes.
-            let signature = format!("{callback}(pg_catalog.bytea)");
-            let oid = Spi::get_one_with_args::<pgrx::pg_sys::Oid>(
-                "SELECT pg_catalog.to_regprocedure($1)::pg_catalog.oid",
-                &[signature.into()],
-            )
-            .map_err(|err| CallError::Other(err.into()))?
-            .ok_or(CallError::NotFound)?;
-            let name = crate::utils::resolve_bytea_name(oid)
-                .map_err(CallError::Other)?
-                .ok_or(CallError::NotFound)?;
+            let name = match cached_callback_name(callback) {
+                Some(name) => name,
+                None => {
+                    register_catalog_invalidation();
+                    let generation = CATALOG_GENERATION.get();
+                    // Resolve text as a PostgreSQL function signature, never as
+                    // SQL. Recheck ownership for persisted subscriptions and
+                    // owner changes.
+                    let signature = format!("{callback}(pg_catalog.bytea)");
+                    let oid = Spi::get_one_with_args::<pgrx::pg_sys::Oid>(
+                        "SELECT pg_catalog.to_regprocedure($1)::pg_catalog.oid",
+                        &[signature.into()],
+                    )
+                    .map_err(|err| CallError::Other(err.into()))?
+                    .ok_or(CallError::NotFound)?;
+                    let name = crate::utils::resolve_bytea_name(oid)
+                        .map_err(CallError::Other)?
+                        .ok_or(CallError::NotFound)?;
+                    remember_callback_name(callback, &name, generation);
+                    name
+                }
+            };
             let sql = format!("SELECT {name}($1)");
             let _ = client
                 .update(&sql, None, &[data.into()])

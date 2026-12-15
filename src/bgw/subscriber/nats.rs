@@ -8,7 +8,11 @@ use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 
 use crate::{
-    bgw::subscriber::{channel::WorkerChannels, pg_api::CallError, InternalWorkerMessage},
+    bgw::subscriber::{
+        channel::{WorkerChannels, WorkerMetrics},
+        pg_api::CallError,
+        InternalWorkerMessage,
+    },
     config::{NatsConnectionOptions, NatsTlsOptions},
     utils::resolve_config_path,
     warn,
@@ -25,8 +29,11 @@ pub(crate) struct NatsConnectionState {
 }
 
 impl NatsConnectionState {
-    pub(super) async fn new(config: &NatsConnectionOptions) -> anyhow::Result<Self> {
-        let client = Self::connect_nats(config).await?;
+    pub(super) async fn new(
+        config: &NatsConnectionOptions,
+        metrics: Arc<WorkerMetrics>,
+    ) -> anyhow::Result<Self> {
+        let client = Self::connect_nats(config, metrics).await?;
         Ok(Self {
             client,
             subscriptions: HashMap::new(),
@@ -128,7 +135,7 @@ impl NatsConnectionState {
         rt: &tokio::runtime::Runtime,
         channels: WorkerChannels,
     ) -> anyhow::Result<()> {
-        let client = rt.block_on(Self::connect_nats(config))?;
+        let client = rt.block_on(Self::connect_nats(config, channels.metrics().clone()))?;
 
         let mut subs = self.unsubscribe_all();
 
@@ -159,8 +166,21 @@ impl NatsConnectionState {
         Ok(())
     }
 
-    async fn connect_nats(config: &NatsConnectionOptions) -> anyhow::Result<async_nats::Client> {
-        let mut opts = async_nats::ConnectOptions::new().client_capacity(config.capacity);
+    async fn connect_nats(
+        config: &NatsConnectionOptions,
+        metrics: Arc<WorkerMetrics>,
+    ) -> anyhow::Result<async_nats::Client> {
+        let mut opts = async_nats::ConnectOptions::new()
+            .client_capacity(config.capacity)
+            .event_callback(move |event| {
+                let metrics = metrics.clone();
+                async move {
+                    // A full subscription buffer: async-nats dropped a message.
+                    if let async_nats::Event::SlowConsumer(_) = event {
+                        metrics.record_drop();
+                    }
+                }
+            });
 
         if let Some(tls) = &config.tls {
             match tls {
@@ -217,8 +237,8 @@ impl NatsConnectionState {
         S: Stream<Item = async_nats::Message> + Unpin,
     {
         while let Some(msg) = sub.next().await {
-            // At-most-once: drop (and count) when the bounded callback lane
-            // is full; never block the task.
+            // At-most-once beyond the byte budget: queue it, or drop and
+            // count it; never block the task.
             let _ = channels.try_send_callback(InternalWorkerMessage::CallbackCall {
                 subject: subject.clone(),
                 data: Arc::from(msg.payload.to_vec()),
@@ -266,7 +286,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("failed to initialize tokio runtime");
-        let (channels, receivers) = WorkerChannels::new();
+        let (channels, mut receivers) = WorkerChannels::new(1 << 20).unwrap();
         let subject: Arc<str> = Arc::from("subject.test");
         let mut stream = tokio_stream::iter(vec![
             build_message("subject.test", b"one"),
@@ -279,7 +299,7 @@ mod tests {
             subject.clone(),
         ));
 
-        // Payloads go on the bounded callback lane, in order.
+        // Payloads go on the callback lane, in order.
         for expected in [b"one", b"two"] {
             assert!(matches!(
                 receivers.callback.try_recv(),
