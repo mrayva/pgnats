@@ -6,8 +6,8 @@ macro_rules! impl_nats_publish {
             #[pgrx::pg_extern]
             $(#[$attr])*
             pub fn [<nats_publish_ $suffix>](subject: &str, payload: $ty, reply: ::pgrx::default!(Option<&str>, "NULL"), headers: ::pgrx::default!(Option<pgrx::JsonB>, "NULL")) -> anyhow::Result<()> {
-                CTX.with_borrow_mut(|ctx| {
-                    ctx.rt.block_on(async {
+                $crate::ctx::with_authorized_context(|ctx| {
+                    $crate::ctx::block_on_interruptible(&ctx.rt, async {
                         let res = ctx.nats_connection.publish(subject, payload, reply, headers.map(|h| h.0)).await;
                         tokio::task::yield_now().await;
                         res
@@ -18,8 +18,8 @@ macro_rules! impl_nats_publish {
             #[pgrx::pg_extern]
             #[doc = concat!("JetStream version of [`nats_publish_", stringify!($suffix), "`].")]
             pub fn [<nats_publish_ $suffix _stream>](subject: &str, payload: $ty, headers: ::pgrx::default!(Option<pgrx::JsonB>, "NULL")) -> anyhow::Result<()> {
-                CTX.with_borrow_mut(|ctx| {
-                    ctx.rt.block_on(async {
+                $crate::ctx::with_authorized_context(|ctx| {
+                    $crate::ctx::block_on_interruptible(&ctx.rt, async {
                         let res = ctx.nats_connection.publish_stream(subject, payload, headers.map(|h| h.0)).await;
                         tokio::task::yield_now().await;
                         res
@@ -38,8 +38,15 @@ macro_rules! impl_nats_request {
             #[pgrx::pg_extern]
             $(#[$attr])*
                 pub fn [<nats_request_ $suffix>](subject: &str, payload: $ty, timeout: Option<i32>) -> anyhow::Result<Vec<u8>> {
-                CTX.with_borrow_mut(|ctx| {
-                    ctx.rt.block_on(ctx.nats_connection.request(subject, payload, timeout.and_then(|x| x.try_into().ok())))
+                $crate::ctx::with_authorized_context(|ctx| {
+                    // Resolve the timeout on the backend thread: reject <= 0 and
+                    // clamp to `pgnats.request_timeout_max_ms` (a NULL timeout is
+                    // bounded by that cap too).
+                    let deadline = $crate::guc::resolve_request_timeout(timeout)?;
+
+                    // The wait is interruptible: query cancel, statement_timeout
+                    // and terminate stop it (see `ctx::block_on_interruptible`).
+                    $crate::ctx::block_on_interruptible(&ctx.rt, ctx.nats_connection.request(subject, payload, deadline))
                 })
             }
         }
@@ -55,8 +62,8 @@ macro_rules! impl_nats_put {
             #[pgrx::pg_extern]
             $(#[$attr])*
                 pub fn [<nats_put_ $suffix>](bucket: String, key: &str, data: $ty) -> anyhow::Result<i64> {
-                CTX.with_borrow_mut(|ctx| {
-                    ctx.rt.block_on(ctx.nats_connection.put_value(bucket, key, data))
+                $crate::ctx::with_authorized_context(|ctx| {
+                    $crate::ctx::block_on_interruptible(&ctx.rt, ctx.nats_connection.put_value(bucket, key, data))
                     .map(|v| v.try_into().unwrap_or(i64::MAX))
                 })
             }
@@ -73,8 +80,8 @@ macro_rules! impl_nats_get {
             #[pgrx::pg_extern]
             $(#[$attr])*
             pub fn [<nats_get_ $suffix>](bucket: String, key: &str) -> anyhow::Result<Option<$ret>> {
-                CTX.with_borrow_mut(|ctx| {
-                    ctx.rt.block_on(ctx.nats_connection.get_value(bucket, key))
+                $crate::ctx::with_authorized_context(|ctx| {
+                    $crate::ctx::block_on_interruptible(&ctx.rt, ctx.nats_connection.get_value(bucket, key))
                 })
             }
         }

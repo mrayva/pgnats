@@ -1,6 +1,6 @@
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
-    sync::{mpsc::Sender, Arc},
+    sync::Arc,
 };
 
 use futures::Stream;
@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 
 use crate::{
-    bgw::subscriber::{pg_api::CallError, InternalWorkerMessage},
+    bgw::subscriber::{channel::WorkerChannels, pg_api::CallError, InternalWorkerMessage},
     config::{NatsConnectionOptions, NatsTlsOptions},
     utils::resolve_config_path,
     warn,
@@ -38,7 +38,7 @@ impl NatsConnectionState {
         subject: Arc<str>,
         fn_name: Arc<str>,
         rt: &tokio::runtime::Runtime,
-        sender: Sender<InternalWorkerMessage>,
+        channels: WorkerChannels,
     ) {
         match self.subscriptions.entry(subject.clone()) {
             // Subject already exists; update or add the function handler
@@ -48,8 +48,12 @@ impl NatsConnectionState {
             // First time subscribing to this subject
             Entry::Vacant(se) => {
                 // Spawn a new handler task for the function
-                let handler =
-                    Self::spawn_subscription_task(self.client.clone(), rt, sender, subject.clone());
+                let handler = Self::spawn_subscription_task(
+                    self.client.clone(),
+                    rt,
+                    channels,
+                    subject.clone(),
+                );
 
                 let _ = se.insert(NatsSubscription {
                     handler,
@@ -122,15 +126,19 @@ impl NatsConnectionState {
         &mut self,
         config: &NatsConnectionOptions,
         rt: &tokio::runtime::Runtime,
-        sender: Sender<InternalWorkerMessage>,
+        channels: WorkerChannels,
     ) -> anyhow::Result<()> {
         let client = rt.block_on(Self::connect_nats(config))?;
 
         let mut subs = self.unsubscribe_all();
 
         for (subject, sub) in &mut subs {
-            sub.handler =
-                Self::spawn_subscription_task(client.clone(), rt, sender.clone(), subject.clone());
+            sub.handler = Self::spawn_subscription_task(
+                client.clone(),
+                rt,
+                channels.clone(),
+                subject.clone(),
+            );
         }
 
         self.client = client;
@@ -181,16 +189,18 @@ impl NatsConnectionState {
     fn spawn_subscription_task(
         client: async_nats::Client,
         rt: &tokio::runtime::Runtime,
-        sender: Sender<InternalWorkerMessage>,
+        channels: WorkerChannels,
         subject: Arc<str>,
     ) -> JoinHandle<()> {
         rt.spawn(async move {
             match client.subscribe(subject.to_string()).await {
                 Ok(mut sub) => {
-                    Self::forward_subscription_stream(&mut sub, sender, subject).await;
+                    Self::forward_subscription_stream(&mut sub, &channels, subject).await;
                 }
                 Err(err) => {
-                    let _ = sender.send(InternalWorkerMessage::UnsubscribeSubject {
+                    // A subscribe failure is a control message: reliable, not
+                    // subject to the bounded callback lane.
+                    channels.send_control(InternalWorkerMessage::UnsubscribeSubject {
                         subject: subject.clone(),
                         reason: err.to_string(),
                     });
@@ -201,38 +211,89 @@ impl NatsConnectionState {
 
     async fn forward_subscription_stream<S>(
         sub: &mut S,
-        sender: Sender<InternalWorkerMessage>,
+        channels: &WorkerChannels,
         subject: Arc<str>,
     ) where
         S: Stream<Item = async_nats::Message> + Unpin,
     {
         while let Some(msg) = sub.next().await {
-            let _ = sender.send(InternalWorkerMessage::CallbackCall {
+            // At-most-once: drop (and count) when the bounded callback lane
+            // is full; never block the task.
+            let _ = channels.try_send_callback(InternalWorkerMessage::CallbackCall {
                 subject: subject.clone(),
                 data: Arc::from(msg.payload.to_vec()),
             });
         }
 
-        let _ = sender.send(InternalWorkerMessage::UnsubscribeSubject {
+        // The stream ended (server closed it, or the connection dropped for
+        // good): tell the worker over the reliable control lane, so the
+        // subscription is not left silently dead.
+        channels.send_control(InternalWorkerMessage::UnsubscribeSubject {
             subject,
             reason: "subscription stream ended".to_string(),
         });
-    }
-
-    #[cfg(any(test, feature = "pg_test"))]
-    pub(crate) async fn forward_subscription_stream_for_test<S>(
-        sub: &mut S,
-        sender: Sender<InternalWorkerMessage>,
-        subject: Arc<str>,
-    ) where
-        S: Stream<Item = async_nats::Message> + Unpin,
-    {
-        Self::forward_subscription_stream(sub, sender, subject).await;
     }
 }
 
 impl Drop for NatsConnectionState {
     fn drop(&mut self) {
         let _ = self.unsubscribe_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::NatsConnectionState;
+    use crate::bgw::subscriber::{channel::WorkerChannels, message::InternalWorkerMessage};
+
+    fn build_message(subject: &str, payload: &[u8]) -> async_nats::Message {
+        async_nats::Message {
+            subject: subject.into(),
+            reply: None,
+            payload: payload.to_vec().into(),
+            headers: None,
+            status: None,
+            description: None,
+            length: payload.len(),
+        }
+    }
+
+    #[test]
+    fn test_subscription_stream_end_is_reported() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to initialize tokio runtime");
+        let (channels, receivers) = WorkerChannels::new();
+        let subject: Arc<str> = Arc::from("subject.test");
+        let mut stream = tokio_stream::iter(vec![
+            build_message("subject.test", b"one"),
+            build_message("subject.test", b"two"),
+        ]);
+
+        rt.block_on(NatsConnectionState::forward_subscription_stream(
+            &mut stream,
+            &channels,
+            subject.clone(),
+        ));
+
+        // Payloads go on the bounded callback lane, in order.
+        for expected in [b"one", b"two"] {
+            assert!(matches!(
+                receivers.callback.try_recv(),
+                Ok(InternalWorkerMessage::CallbackCall { subject: s, data })
+                    if s.as_ref() == subject.as_ref() && data.as_ref() == expected
+            ));
+        }
+        assert!(receivers.callback.try_recv().is_err());
+
+        // The end of the stream goes on the reliable control lane.
+        assert!(matches!(
+            receivers.control.try_recv(),
+            Ok(InternalWorkerMessage::UnsubscribeSubject { subject: s, reason })
+                if s.as_ref() == subject.as_ref() && reason == "subscription stream ended"
+        ));
     }
 }

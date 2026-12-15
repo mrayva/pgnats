@@ -1,6 +1,96 @@
 # CHANGELOG
 
-## [1.1.5] - 2026-08-23
+## [2.2.0-fork.1] - unreleased
+
+Merges upstream luxms/pgnats 2.2.0 (security review F-001 to F-006, GHSA-6prf-2g74-m883,
+PostgreSQL 15+ on the Luxms pgrx 0.20.1 fork) into this fork, keeping the fork's
+additions (fork 1.1.1 to 1.1.5 below; those fork releases branched off upstream 1.1.0).
+
+### Fixed
+
+* Query cancel, `statement_timeout` and `pg_terminate_backend()` now stop every pgnats
+  call that waits on NATS, within about 50 ms. Before, a backend waiting on an
+  unreachable server (`nats_publish_flush()`, a request, a JetStream or KV call, or a
+  plain publish once the client's send buffer filled) ignored all three until NATS came
+  back, and SIGKILL, which restarts the whole cluster, was the only way out. Upstream
+  2.2.0 only bounded requests (`pgnats.request_timeout_max_ms`); the bound remains.
+* A rollback now discards the acks its transaction queued with
+  `nats_publish_binary_stream_async`/`nats_put_binary_async`. Before, a failed ack
+  from a rolled-back transaction failed a later, unrelated transaction's
+  `nats_publish_stream_flush()`.
+* Reuse the foreign-server authorization (superuser, or USAGE) within a statement.
+  Upstream 2.2.0 checks it with SPI queries on every call, which made a per-row
+  `nats_publish_*` about 190x slower than before (44 s instead of 0.23 s for 500,000
+  rows); the merged build takes about 0.2 s. The check still runs again for each
+  statement, after any catalog change in the transaction, and whenever the current role
+  changes, so a `REVOKE` committed by another session applies from this session's next
+  statement rather than in the middle of a running one.
+* Queue a configuration change that arrives while a database's subscriber worker is
+  still starting (the fork's 1.1.x launcher fix), on top of upstream's pending-control
+  queue, which covered subscribe/unsubscribe only.
+* Keep reporting a subscription whose NATS stream has ended to the worker (fork 1.1.x),
+  now over upstream's reliable control lane.
+
+### Upgrading
+
+* From upstream 2.2.0, or fork 1.1.5: `pgnats--2.2.0--2.2.0-fork.1.sql` /
+  `pgnats--1.1.5--2.2.0-fork.1.sql` add the fork's four functions. Older versions of
+  either line chain to these.
+* Subscribing, unsubscribing and FDW configuration now require a superuser, callbacks must
+  be owned by a superuser in a superuser-controlled schema, and other roles need
+  `GRANT USAGE ON FOREIGN SERVER ...` to use pgnats at all (upstream 2.1.0).
+
+## [2.2.0] - 2026-12-09
+
+### Security
+
+* Fix a permanent deadlock in the subscription API (GHSA-6prf-2g74-m883): the launcher no longer holds `pgnats_launcher_message_bus` across a blocking `shm_mq` send, and delivery is nonblocking and resumable.
+* Bound per-worker mailbox and queue memory; reject overload with SQLSTATE `53400` instead of blocking or silently dropping control messages.
+* Run subscription callbacks through a bounded lane with a separate reliable control lane, so a callback flood cannot starve subscribe/unsubscribe; Core NATS callbacks are at-most-once.
+* Make re-entrant `nats_subscribe`/`nats_unsubscribe` from a callback nonblocking; overload returns an error instead of re-entering the deadlock.
+* Bound `nats_request_*` waits with the new `pgnats.request_timeout_max_ms` setting (default 60 s, superuser-only); non-positive timeouts are rejected and larger values are clamped.
+* Recover subscriber workers after a kill or configuration change and resubscribe without silent loss.
+
+### Fixed
+
+* Recover from partial `shm_mq` writes by retrying the same payload (`nowait`, `force_flush`) and popping only after success.
+* Keep unrelated databases responsive while a callback is slow or blocked.
+* Drain the launcher bus without head-of-line blocking and release the lock before sending.
+
+### Added
+
+* Deterministic black-box regression suite (`tests/deadlock`, `t00`–`t09`) covering the deadlock, saturation, partial sends, worker kill, callback flood, request timeout and missing-worker cases.
+
+## [2.1.0] - 2026-12-04
+
+### Fixed
+
+* Adopt Luxms pgrx `v0.20.1.1` to accept packaged PostgreSQL compiler metadata and diagnostic flags while preserving ABI checks.
+* Install matching Clang 17 and ICU development headers for MosOS packaging.
+* Select `xid8` from the installed server's `TransactionId` width, fixing Astra builds that enabled it for Postgres Pro Standard (#34).
+* Isolate Cargo output and PGRX configuration for each vendor, PostgreSQL version, and XID width across Astra, RPM, and ALT packages.
+
+### Security
+
+* Apply the separate rust-in-peace source review: enforce administrative and foreign-server permissions, and validate callback identity and ownership.
+* Harden shared-memory queue boundaries, object buffering and cached connection reloads.
+* Add a threat model, deployment guidance and regression coverage; see `docs/security/rust-in-peace-review.md`.
+
+## [2.0.0] - 2026-12-03
+
+### Security
+
+* Update `rustls-webpki`, `webpki-roots`, `url`, and Tokio to address certificate trust, URL stack exhaustion, and I/O safety advisories.
+* Force the serial `curve25519-dalek` backend on x86_64 to avoid RUSTSEC-2026-0620 while NATS authentication depends on the 4.x series. Version-only scanners still flag this dependency; builds must retain the Cargo configuration's backend flag.
+
+### Changed
+
+* Upgrade the Luxms pgrx fork and cargo-pgrx to 0.20.1, requiring Rust 1.99.1.
+* Require PostgreSQL 15 or newer, default to PostgreSQL 15, and remove PostgreSQL 14 compatibility paths. Supported build features cover PostgreSQL 15–18.
+* Build the CI cargo-pgrx tool from the same revision as the extension's lockfile.
+* Add the extension upgrade path from 1.1.1 to 2.0.0; the SQL API and schema are unchanged.
+
+## [fork 1.1.5] - 2026-08-23
 
 ### Added
 
@@ -38,7 +128,7 @@
   before relying on it as a complete fix for this specific extreme load
   shape.
 
-## [1.1.4] - 2026-08-17
+## [fork 1.1.4] - 2026-08-17
 
 ### Changed
 
@@ -61,7 +151,7 @@
   was meant to remove. Batch size is the lever that works here, not
   batch *granularity*.
 
-## [1.1.3] - 2026-08-17
+## [fork 1.1.3] - 2026-08-17
 
 ### Changed
 
@@ -80,7 +170,7 @@
   217,014 rows/s (**+11%**) - roughly tracking the allocator's measured
   share of the profile.
 
-## [1.1.2] - 2026-08-17
+## [fork 1.1.2] - 2026-08-17
 
 ### Added (New Features)
 
@@ -104,7 +194,7 @@
   16-client aggregate ceiling (41,382 msgs/s), which has no async/
   pipelined put mode to compare against directly.
 
-## [1.1.1] - 2026-08-17
+## [fork 1.1.1] - 2026-08-17
 
 ### Fixed
 
@@ -138,24 +228,35 @@
   `nats_publish_binary_stream_async()` is not durable until this is
   called** - nothing flushes it automatically.
 
+## [1.1.1] - 2026-10-14
+
+### Security
+
+* Upgrade `async-nats` to 0.47 and refresh `rustls` and `rustls-webpki` to fix TLS handshake and certificate/CRL validation vulnerabilities.
+* Update `tokio-postgres` and retain the `postgres-protocol` fixes for malformed PostgreSQL responses and excessive SCRAM iteration counts.
+* Update both affected `rand` dependency versions and `time` to fix unsoundness and stack-exhaustion vulnerabilities.
+* Update the test HTTP server to use patched `h2`, update `anyhow`, and use the Git CLI for build metadata to remove vulnerable `git2` code.
+
+### Changed
+
+* Raise the minimum supported Rust version to 1.88, as required by the updated dependencies.
+* Add the extension upgrade path from 1.1.0 to 1.1.1; the SQL API and schema are unchanged.
+
 ## [1.1.0] - 2025-12-15
 
-### Changed (Breaking Changes)
-
-* Subscription Table Refactoring: The `pgnats.subscriptions` table structure was fundamentally changed to improve reliability and internal processing:
-
-  * The `callback` column (TEXT) was removed.
-
-  * The `fn_oid` column (OID) was added to store the PostgreSQL function's Object ID.
-
-> [!WARNING] 
-> Impact: During the upgrade, all existing subscriptions are migrated by resolving the function name to its OID. Subscriptions referencing non-existent functions will be dropped during migration.
+### Changed
 
 * Changed `pgnats_version()` signature: The function providing version information has been updated to return a detailed table of build metadata instead of a single text string.
 
   * Old Signature: `pgnats_version() RETURNS TEXT`
 
   * New Signature: `pgnats_version() RETURNS TABLE (version TEXT, commit_date TEXT, short_commit TEXT, branch TEXT, last_tag TEXT)`
+
+* Changed `nats_subscribe()` and `nats_unsubscribe()` signatures: The second parameter changed from function name (`TEXT`) to function OID (`OID`). Use `regproc` cast for convenience: `SELECT nats_subscribe('subject', 'my_function'::regproc);`
+
+  * Old Signature: `nats_subscribe(subject TEXT, fn_name TEXT)`
+
+  * New Signature: `nats_subscribe(subject TEXT, fn_oid OID)`
 
 ### Added (New Features)
 

@@ -1,8 +1,8 @@
 [package]
 name = "pgnats"
-version = "1.1.5"
+version = "2.2.0-fork.1"
 edition = "2021"
-rust-version = "1.82.0"
+rust-version = "1.99.1"
 
 [lib]
 crate-type = ["cdylib", "lib"]
@@ -10,8 +10,6 @@ crate-type = ["cdylib", "lib"]
 [features]
 default = ["pg18", "kv", "object_store", "sub"]
 pg_test = ["warp"]
-pg13 = ["pgrx/pg13", "pgrx-tests/pg13"]
-pg14 = ["pgrx/pg14", "pgrx-tests/pg14"]
 pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
 pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
 pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
@@ -26,18 +24,25 @@ kv = []
 object_store = []
 sub = ["postcard", "reqwest"]
 
+# Compile-only gate for the queue-interface unit tests
+# (src/pg_tests/queue_interface_tests.rs). These exercise the FROZEN
+# launcher-branch interfaces (`RingQueue::try_recv_into`, `dsm_queue_size`)
+# which only exist after the fix/launcher branch is merged. Do NOT enable on
+# v2.1.0 (the symbols are absent). See tests/deadlock/README.md.
+launcher-fix = []
+
 [dependencies]
 anyhow = { version = "1.0", default-features = false }
 async-nats = { version = "0.50.0" }
 futures = "0.3.31"
 mimalloc = "0.1"
 pastey = "0.2.1"
-pgrx = { git = "https://github.com/pgcentralfoundation/pgrx.git", rev = "70383e884582d1bcc7cd681d10886b995a2830cb", version = "0.19.2", features = [
+pgrx = { git = "https://github.com/luxms/pgrx", tag = "v0.20.1.2", version = "0.20.1", features = [
     "unsafe-postgres",
 ] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.138"
-tokio = { version = "1.43.0", features = ["rt", "rt-multi-thread"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "time"] }
 tokio-stream = { version = "0.1.17", features = ["net"] }
 
 postcard = { optional = true, version = "1.0.0", default-features = false, features = ["use-std"] }
@@ -49,18 +54,22 @@ reqwest = { optional = true, version = "0.12.22", default-features = false, feat
 shadow-rs = { version = "1.0.0", default-features = false }
 
 # dev-dependencies
-warp = { optional = true, version = "0.3.7", default-features = false }
+warp = { optional = true, version = "0.4.3", default-features = false, features = ["server"] }
 
 [dev-dependencies]
-pgrx-tests = { git = "https://github.com/pgcentralfoundation/pgrx.git", rev = "70383e884582d1bcc7cd681d10886b995a2830cb", version = "0.19.2" }
+pgrx-tests = { git = "https://github.com/luxms/pgrx", tag = "v0.20.1.2", version = "0.20.1" }
 
 [build-dependencies]
 anyhow = { version = "1.0", default-features = false }
 cargo_toml = "0.21.0"
-shadow-rs = "=0.38.1"
+# Use the git CLI backend to avoid the vulnerable optional git2 dependency.
+shadow-rs = { version = "=0.38.1", default-features = false, features = ["tzdb"] }
 
 [profile.dev]
 panic = "unwind"
+
+[profile.dev.build-override]
+opt-level = 3
 
 [profile.release]
 panic = "unwind"
@@ -74,13 +83,13 @@ unused_extern_crates = 'warn'
 trivial_numeric_casts = 'warn'
 unstable_features = 'warn'
 unused_import_braces = 'warn'
-unused-lifetimes = 'warn'
-unused-macro-rules = 'warn'
+unused_lifetimes = 'warn'
+unused_macro_rules = 'warn'
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
 check-cfg = [
-    'cfg(feature, values("pg13", "pg14", "pg15", "pg16", "pg17", "pg18", "pg19"))',
+    'cfg(feature, values("pg15", "pg16", "pg17", "pg18", "pg19"))',
 ]
 
 [lints.clippy]

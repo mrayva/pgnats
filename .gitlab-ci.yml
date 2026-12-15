@@ -27,10 +27,11 @@ include:
     inputs:
       atack_surface: "indirect"
       security_function: "yes"
-  - component: $CI_SERVER_FQDN/devops/cicd/uploadToDevrepo@main
-    inputs:
-      repo: "luxms-thirdparty"
-      repo_path: "devrepo.spb.luxms.com"
+  # need var BI_REPO
+  # stage: deploy
+  - project: 'devops/gitlab-ci'
+    ref: master
+    file: 'ci/include/upload-to-devrepo.yml'
     rules:
       - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+.\d+.\d+/'
 
@@ -42,14 +43,24 @@ include:
       && DISTTAG=$(rpm -qp *.rpm --qf %{disttag})
       && echo "DISTTAG   ${DISTTAG}"
 
+packaging-tests:
+  stage: test
+  script:
+    - dnf -y install clang make python3
+    - python3 pkgBuild/test_package.py
+
 linter:
   stage: test
+  parallel:
+    matrix:
+      - PG_VERSION: ["15", "16", "17", "18"]
   before_script:
     - dnf config-manager --add-repo https://devrepo.spb.luxms.com/luxms-thirdparty/el/9/x86_64/
   script:
-    - dnf -y install cargo cargo-pgrx clippy rustfmt bison flex zlib-devel clang llvm-devel readline-devel openssl-devel
-    - cargo pgrx init --pg14 download
-    - cargo clippy -- -D warnings
+    - dnf -y install cargo cargo-pgrx clippy rustfmt bison flex zlib-devel clang llvm-devel readline-devel openssl-devel libicu-devel git curl xz
+    - bash ci/install-toolchain.sh
+    - cargo pgrx init --pg${PG_VERSION} download
+    - cargo clippy --locked --no-default-features --features "pg${PG_VERSION},kv,object_store,sub" -- -D warnings
 
 cleanBuildPg18_3:
   stage: test
@@ -91,10 +102,14 @@ buildRpm:
                     dnf -y module enable postgresql:${PG_VERSION};
                   fi;
                   dnf config-manager --add-repo https://devrepo.spb.luxms.com/luxms-thirdparty/el/9/x86_64/;;
+        "rocky10") dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-10-x86_64/pgdg-redhat-repo-latest.noarch.rpm;
+                   dnf -qy --enablerepo=crb install perl-IPC-Run
+                   dnf config-manager --add-repo https://devrepo.spb.luxms.com/luxms-thirdparty/el/10/x86_64/;;
       esac
   script:
-    - tar -zcf ../pgsql-nats-v${VERSION}.tar.gz ./*
+    - tar -zcf ../pgsql-nats-v${VERSION}.tar.gz ./* ./.cargo ./.cargo-pgrx-version
     - dnf builddep -y ./pkgBuild/RPM/${CI_PROJECT_NAME}.spec -D "version ${VERSION}" -D "pg_ver ${PG_VERSION}"
+    - bash ci/install-toolchain.sh
     - rpmbuild -bb ./pkgBuild/RPM/${CI_PROJECT_NAME}.spec
       --define "_topdir $(pwd)"
       --define "_sourcedir $(pwd)/../"
@@ -110,13 +125,10 @@ buildRpm:
       - "*.rpm"
   parallel:
     matrix:
-      - OS_VER:
-          - "rocky9"
-          - "redos7"
-          - "redos8"
-        PG_VERSION:
-          - "15"
-          - "17"
+      - OS_VER: [ "redos7","redos8","rocky9","rocky10" ]
+        PG_VERSION: [ "17" ]
+      - OS_VER: [ "rocky9","redos8","redos7" ]
+        PG_VERSION: [ "15" ]
 
 buildALSE:
   stage: build
@@ -143,8 +155,7 @@ buildALSE:
     - echo "deb https://devrepo.spb.luxms.com/luxms-thirdparty/alse ${ALSE_VER}_x86-64 main" >> /etc/apt/sources.list.d/luxmsbi.list
     - apt update
     - echo yes | mk-build-deps -ri -t "apt -o=Debug::pkgProblemResolver=yes --no-install-recommends --no-install-suggests"
-    - curl -sL https://devrepo.spb.luxms.com/rust/rust-1.92.0-x86_64-unknown-linux-gnu.tar.gz | tar -zx
-    - ./rust-1.92.0-x86_64-unknown-linux-gnu/install.sh
+    - bash ci/install-toolchain.sh
     - echo "${GPG_ALSE}" | gpg --batch --import
     - echo "${GPG_ALSE_PASS}">GPG_PASS
   script:
@@ -177,10 +188,9 @@ buildAlt10:
     - mv ./pkgBuild/ALT/alt.apt-preference /etc/apt/preferences.d/libpq5
     - apt-get update
     - apt-get install -y $(rpmspec -q --buildrequires ./pkgBuild/ALT/${CI_PROJECT_NAME}.spec -D "version ${VERSION}")
-    - curl -sL https://devrepo.spb.luxms.com/rust/rust-1.92.0-x86_64-unknown-linux-gnu.tar.gz | tar -zx
-    - ./rust-1.92.0-x86_64-unknown-linux-gnu/install.sh
+    - bash ci/install-toolchain.sh
   script:
-    - tar -zcf ../pgsql-nats-v${VERSION}.tar.gz ./*
+    - tar -zcf ../pgsql-nats-v${VERSION}.tar.gz ./* ./.cargo ./.cargo-pgrx-version
     - rpmbuild -bb ./pkgBuild/ALT/${CI_PROJECT_NAME}.spec
       --define "_topdir $(pwd)"
       --define "_sourcedir $(pwd)/../"
@@ -201,11 +211,10 @@ buildRpmMosOS:
   before_script:
     - zypper ar -G https://katello.spb.luxms.com/pulp/content/Luxms/Library/custom/mosos15/pgsql${PG_VER}/ pgsql
     - zypper ar -G https://devrepo.spb.luxms.com/luxms-thirdparty/mosos/15.5/x86_64/ luxmsbi
-    - curl -sL https://devrepo.spb.luxms.com/rust/rust-1.92.0-x86_64-unknown-linux-gnu.tar.gz | tar -zx
-    - ./rust-1.92.0-x86_64-unknown-linux-gnu/install.sh
   script:
-    - tar -zcf ../pgsql-nats-v${VERSION}.tar.gz ./*
+    - tar -zcf ../pgsql-nats-v${VERSION}.tar.gz ./* ./.cargo ./.cargo-pgrx-version
     - zypper install -y $(rpmspec -q --buildrequires ./pkgBuild/RPM/${CI_PROJECT_NAME}.spec -D "version ${VERSION}" -D "pg_ver ${PG_VER}")
+    - bash ci/install-toolchain.sh
     - rpmbuild -bb ./pkgBuild/RPM/${CI_PROJECT_NAME}.spec
       --define "_topdir $(pwd)"
       --define "_sourcedir $(pwd)/../"
@@ -230,16 +239,17 @@ deployToStand:
   variables:
     HOST1: pgnats-cluster-pg01.spb.luxms.com
     HOST2: pgnats-cluster-pg02.spb.luxms.com
-    PKG_DEPLOY: pgsql15-nats-${VERSION}-1.el9.x86_64.rpm
   before_script:
     - eval $(ssh-agent -s)
     - echo "${SSH_RUNNER_KEY}" | tr -d '\r' | ssh-add -
     - ssh-keyscan -t ecdsa ${HOST1}  >> ~/.ssh/known_hosts
     - ssh-keyscan -t ecdsa ${HOST2}  >> ~/.ssh/known_hosts
+    - PKG_DEPLOY=$(ls pgsql15-nats-${VERSION}-*.el9.x86_64.rpm | head -1)
+    - PKG_NAME=$(basename ${PKG_DEPLOY} .rpm)
   script:
     - scp ${PKG_DEPLOY} root@${HOST1}:/root/
     - scp ${PKG_DEPLOY} root@${HOST2}:/root/
-    - if [[ ! "$CI_COMMIT_TAG" ]]; then 
+    - if ssh root@${HOST1} "rpm -q ${PKG_NAME}" &>/dev/null; then
         ssh root@${HOST1} "dnf -y reinstall /root/${PKG_DEPLOY} && rm -f /root/${PKG_DEPLOY} && patronictl -c /etc/patroni/patroni.yml restart pgnats-cluster ${HOST1} --force";
         ssh root@${HOST2} "dnf -y reinstall /root/${PKG_DEPLOY} && rm -f /root/${PKG_DEPLOY} && patronictl -c /etc/patroni/patroni.yml restart pgnats-cluster ${HOST2} --force";
       else

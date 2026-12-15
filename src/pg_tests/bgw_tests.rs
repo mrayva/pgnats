@@ -1,8 +1,12 @@
-#![allow(clippy::expect_used, clippy::undocumented_unsafe_blocks, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used
+)]
 
 #[cfg(any(test, feature = "pg_test"))]
 pub fn init_test_shared_memory() {
-    use pgrx::{pg_guard, pg_shmem_init, pg_sys};
+    use pgrx::pg_shmem_init;
 
     use crate::pg_tests::bgw_tests::tests_items::*;
 
@@ -31,8 +35,8 @@ mod tests_items {
 
     generate_test_background_worker!(
         1,                   // test number
-        c"l1",               // launcher message bus shared memory name
-        c"r1",               // result shared memory name
+        c"pgnats_test_l1",   // launcher message bus shared memory name
+        c"pgnats_test_r1",   // result shared memory name
         "create_test_fdw_1", // name of extension_sql
         r#"
         CREATE TABLE test_subscription_table_1 (
@@ -47,8 +51,8 @@ mod tests_items {
 
     generate_test_background_worker!(
         2,
-        c"l2",
-        c"r2",
+        c"pgnats_test_l2",
+        c"pgnats_test_r2",
         "create_test_fdw_2",
         r#"
         CREATE TABLE test_subscription_table_2 (
@@ -68,8 +72,8 @@ mod tests_items {
 
     generate_test_background_worker!(
         3,
-        c"l3",
-        c"r3",
+        c"pgnats_test_l3",
+        c"pgnats_test_r3",
         "create_test_fdw_3",
         r#"
         CREATE TABLE test_subscription_table_3 (
@@ -85,8 +89,8 @@ mod tests_items {
 
     generate_test_background_worker!(
         4,
-        c"l4",
-        c"r4",
+        c"pgnats_test_l4",
+        c"pgnats_test_r4",
         "create_test_fdw_4",
         r#"
         CREATE TABLE test_subscription_table_4 (
@@ -102,8 +106,8 @@ mod tests_items {
 
     generate_test_background_worker!(
         5,
-        c"l5",
-        c"r5",
+        c"pgnats_test_l5",
+        c"pgnats_test_r5",
         "create_test_fdw_5",
         r#"
         CREATE TABLE test_subscription_table_5 (
@@ -119,8 +123,8 @@ mod tests_items {
 
     generate_test_background_worker!(
         6,
-        c"l6",
-        c"r6",
+        c"pgnats_test_l6",
+        c"pgnats_test_r6",
         "create_test_fdw_6",
         r#"
         CREATE TABLE test_subscription_table_6 (
@@ -143,14 +147,13 @@ pub(super) mod tests {
         sync::mpsc::Sender,
     };
 
-    use pgrx::{PgLwLock, Spi, bgworkers::BackgroundWorkerBuilder, pg_test};
+    use pgrx::{bgworkers::BackgroundWorkerBuilder, pg_test, PgLwLock, Spi};
 
     use crate::{
         api,
         bgw::{
-            launcher::context::LauncherContext,
-            notification::PgInstanceNotification, ring_queue::RingQueue,
-            subscriber::pg_api::PgInstanceStatus,
+            launcher::context::LauncherContext, notification::PgInstanceNotification,
+            ring_queue::RingQueue, subscriber::pg_api::PgInstanceStatus,
         },
         constants::EXTENSION_NAME,
         pg_tests::bgw_tests::tests_items::*,
@@ -490,119 +493,39 @@ pub(super) mod tests {
     }
 
     #[pg_test]
-    fn test_launcher_buffers_pending_messages() {
-        use crate::bgw::subscriber::message::SubscriberMessage;
+    fn test_launcher_queues_config_for_starting_worker() {
+        use crate::bgw::{launcher::mailbox::ControlKind, SUBSCRIBER_ENTRY_POINT};
 
         let mut ctx = LauncherContext::default();
         let db_oid = unsafe { pgrx::pg_sys::MyDatabaseId }.to_u32();
-        ctx.init_pending_messages_for_test(db_oid);
+        // No such FDW: the default configuration, which is all this test needs.
+        let config = crate::config::fetch_config("pgnats_fdw_test_none");
 
+        // The first configuration starts a worker; it reads its own config.
+        assert!(ctx
+            .handle_new_config_message(db_oid, config.clone(), SUBSCRIBER_ENTRY_POINT)
+            .unwrap()
+            .is_some());
+        assert!(ctx.pending_control_kinds_for_test(db_oid).is_empty());
+
+        // A change that arrives while that worker is still starting must be
+        // queued for it (it may already have read the old one), in order with
+        // subscription changes.
+        ctx.handle_new_config_message(db_oid, config, SUBSCRIBER_ENTRY_POINT)
+            .unwrap();
         ctx.handle_subscribe_message(
             db_oid,
             "subject.buffered".to_string(),
             "fn_buffered".to_string(),
+            SUBSCRIBER_ENTRY_POINT,
         )
         .unwrap();
-        ctx.handle_unsubscribe_message(
-            db_oid,
-            "subject.buffered".to_string(),
-            "fn_buffered".to_string(),
-        )
-        .unwrap();
-
-        let buffered = ctx.take_pending_messages_for_test(db_oid);
-        assert_eq!(buffered.len(), 2);
-
-        assert!(matches!(
-            buffered.first(),
-            Some(SubscriberMessage::Subscribe { subject, fn_name })
-                if subject == "subject.buffered" && fn_name == "fn_buffered"
-        ));
-
-        assert!(matches!(
-            buffered.get(1),
-            Some(SubscriberMessage::Unsubscribe { subject, fn_name })
-                if subject == "subject.buffered" && fn_name == "fn_buffered"
-        ));
-
-    }
-
-    #[pg_test]
-    fn test_launcher_missing_worker_errors() {
-        let mut ctx = LauncherContext::default();
-
-        let result = ctx.handle_subscribe_message(
-            unsafe { pgrx::pg_sys::MyDatabaseId }.to_u32(),
-            "subject.missing".to_string(),
-            "fn_missing".to_string(),
+        assert_eq!(
+            ctx.pending_control_kinds_for_test(db_oid),
+            vec![ControlKind::Config, ControlKind::Subscribe]
         );
 
-        assert!(result.is_err(), "missing worker should not silently drop subscribe");
-    }
-
-    #[pg_test]
-    fn test_subscription_stream_end_cleanup() {
-        use std::sync::{mpsc::channel, Arc};
-
-        use tokio_stream::iter;
-
-        use crate::bgw::subscriber::{
-            message::InternalWorkerMessage, NatsConnectionState,
-        };
-
-        fn build_message(subject: &str, payload: &[u8]) -> async_nats::Message {
-            async_nats::Message {
-                subject: subject.into(),
-                reply: None,
-                payload: payload.to_vec().into(),
-                headers: None,
-                status: None,
-                description: None,
-                length: payload.len(),
-            }
-        }
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("failed to initialize tokio runtime");
-        let (sender, receiver) = channel();
-        let subject: Arc<str> = Arc::from("subject.test");
-        let mut stream = iter(vec![
-            build_message("subject.test", b"one"),
-            build_message("subject.test", b"two"),
-        ]);
-
-        rt.block_on(NatsConnectionState::forward_subscription_stream_for_test(
-            &mut stream,
-            sender,
-            subject.clone(),
-        ));
-
-        assert!(matches!(
-            receiver.recv().expect("missing first callback"),
-            InternalWorkerMessage::CallbackCall {
-                subject: callback_subject,
-                data,
-            } if callback_subject.as_ref() == subject.as_ref() && data.as_ref() == b"one"
-        ));
-
-        assert!(matches!(
-            receiver.recv().expect("missing second callback"),
-            InternalWorkerMessage::CallbackCall {
-                subject: callback_subject,
-                data,
-            } if callback_subject.as_ref() == subject.as_ref() && data.as_ref() == b"two"
-        ));
-
-        assert!(matches!(
-            receiver.recv().expect("missing unsubscribe notification"),
-            InternalWorkerMessage::UnsubscribeSubject {
-                subject: unsubscribed_subject,
-                reason,
-            } if unsubscribed_subject.as_ref() == subject.as_ref()
-                && reason == "subscription stream ended"
-        ));
+        ctx.shutdown_all_workers();
     }
 
     fn pgnats_subscribe<const N: usize>(
@@ -617,8 +540,7 @@ pub(super) mod tests {
                 subject,
                 fn_name,
             },
-            5,
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
         )
         .unwrap();
     }
@@ -632,8 +554,7 @@ pub(super) mod tests {
                 db_oid: unsafe { pgrx::pg_sys::MyDatabaseId.to_u32() },
                 master,
             },
-            5,
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
         )
         .expect("Failed to send ChangeStatus message to launcher")
     }
@@ -650,8 +571,7 @@ pub(super) mod tests {
                 subject,
                 fn_name,
             },
-            5,
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
         )
         .unwrap();
     }
@@ -687,25 +607,25 @@ pub(super) mod tests {
     #[cfg(feature = "pg_test")]
     async fn start_mock_patroni(name: String, start_sdr: Sender<()>, patroni_addr: &str) {
         use tokio::net::TcpListener;
-        use tokio_stream::wrappers::TcpListenerStream;
         use warp::Filter;
 
-        let patroin_route = warp::path("patroni").and(warp::get()).map(move || {
-            let response = serde_json::json!({
-                "patroni": {
-                    "name": name
-                }
-            });
+        let patroin_route = warp::path("patroni")
+            .and(warp::get())
+            .map(move || {
+                let response = serde_json::json!({
+                    "patroni": {
+                        "name": name
+                    }
+                });
 
-            warp::reply::json(&response)
-        });
+                warp::reply::json(&response)
+            })
+            .boxed();
 
         let listener = TcpListener::bind(patroni_addr).await.unwrap();
 
         start_sdr.send(()).unwrap();
 
-        warp::serve(patroin_route)
-            .run_incoming(TcpListenerStream::new(listener))
-            .await;
+        warp::serve(patroin_route).incoming(listener).run().await;
     }
 }

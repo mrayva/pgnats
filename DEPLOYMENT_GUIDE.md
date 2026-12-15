@@ -19,7 +19,7 @@ This guide covers deploying pgnats in various environments from development to p
 ### Prerequisites
 
 - PostgreSQL 18 installed
-- Rust toolchain (1.82.0+)
+- Rust toolchain (1.99.1+, required by the Luxms pgrx 0.20.1 fork)
 - NATS server running
 - Build tools (gcc, make, libclang)
 

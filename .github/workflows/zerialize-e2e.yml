@@ -14,7 +14,8 @@ jobs:
       PGPORT: 5418
       PGDATABASE: postgres
       NATS_SERVER_VERSION: v2.14.4
-      CARGO_PGRX_VERSION: 0.19.1
+      # Must match the pgrx pin in Cargo.toml (Luxms fork, see INSTALL.md).
+      CARGO_PGRX_TAG: v0.20.1.2
 
     steps:
       - name: Checkout pgnats
@@ -93,7 +94,9 @@ jobs:
 
       - name: Install cargo-pgrx
         run: |
-          cargo install cargo-pgrx --version "${CARGO_PGRX_VERSION}" --locked
+          # pgrx 0.20.1 needs Rust 1.99.1 or newer (Cargo.toml rust-version).
+          rustup update stable && rustup default stable
+          cargo install cargo-pgrx --git https://github.com/luxms/pgrx --tag "${CARGO_PGRX_TAG}" --version 0.20.1 --locked
           "$HOME/.cargo/bin/cargo-pgrx" pgrx init "--pg${PG_MAJOR}" "$PG_CONFIG"
 
       - name: Build and install pgnats

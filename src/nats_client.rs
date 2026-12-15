@@ -45,9 +45,12 @@ async fn drain_stream_acks(
 ) -> anyhow::Result<u64> {
     let count = pending.len() as u64;
 
-    let results =
-        futures::future::join_all(pending.into_iter().map(std::future::IntoFuture::into_future))
-            .await;
+    let results = futures::future::join_all(
+        pending
+            .into_iter()
+            .map(std::future::IntoFuture::into_future),
+    )
+    .await;
 
     let errors: Vec<String> = results
         .into_iter()
@@ -131,28 +134,35 @@ impl NatsClient {
         Ok(())
     }
 
+    /// Send a request to `subject` and await a single reply, bounded by `timeout`.
+    ///
+    /// The deadline is authoritative: `send_request` is wrapped in
+    /// [`tokio::time::timeout`], so a responder that never replies cannot block
+    /// the backend beyond `timeout` (which the caller derives from
+    /// `pgnats.request_timeout_max_ms`). On expiry a clear error is returned.
     pub async fn request(
         &mut self,
         subject: impl ToString,
         message: impl ToBytes,
-        timeout: Option<u64>,
+        timeout: Duration,
     ) -> anyhow::Result<Vec<u8>> {
         let subject = subject.to_string();
         let message: Vec<u8> = message.to_bytes()?;
 
         let request = Request::new().payload(message.into());
 
-        let request = if let Some(timeout) = timeout {
-            request.timeout(Some(Duration::from_millis(timeout)))
-        } else {
-            request
-        };
-
-        let result = self
-            .get_connection()
-            .await?
-            .send_request(subject, request)
-            .await?;
+        let result = tokio::time::timeout(
+            timeout,
+            self.get_connection()
+                .await?
+                .send_request(subject.clone(), request),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "nats_request timed out for subject '{subject}' after {timeout:?} without a reply"
+            )
+        })??;
 
         Ok(result.payload.to_vec())
     }
@@ -307,6 +317,12 @@ impl NatsClient {
     /// number flushed by *this* call - not a running total, and not
     /// necessarily every publish since the backend connected, since an
     /// automatic drain may already have flushed and cleared earlier ones.
+    /// Drops every queued ack without awaiting it (transaction abort; see
+    /// `ctx::discard_pending_acks_on_abort`).
+    pub fn discard_stream_acks(&mut self) {
+        self.pending_stream_acks.clear();
+    }
+
     pub async fn flush_stream_acks(&mut self) -> anyhow::Result<u64> {
         let pending = std::mem::take(&mut self.pending_stream_acks);
         drain_stream_acks(pending).await
@@ -367,6 +383,7 @@ impl NatsClient {
 
         {
             self.cached_buckets.clear();
+            self.cached_object_stores.clear();
             let _ = self.jetstream.take();
             let _ = self.current_config.take();
         }
@@ -374,6 +391,13 @@ impl NatsClient {
         if let Some(conn) = connection {
             let _ = conn.drain().await;
         }
+    }
+
+    /// Whether `new_config` differs from the configuration the cached
+    /// connection was made with, i.e. whether
+    /// [`Self::check_and_invalidate_connection`] would do anything.
+    pub fn config_changed(&self, new_config: &Config) -> bool {
+        self.current_config.as_ref().map(|c| &c.nats_opt) != Some(&new_config.nats_opt)
     }
 
     pub async fn check_and_invalidate_connection(&mut self, new_config: Config) {
@@ -444,7 +468,9 @@ impl NatsClient {
         let store = self.get_or_create_object_store(store).await?;
         let mut file = store.get(name).await?;
 
-        let mut content = Vec::with_capacity(file.info().size);
+        // Object metadata is supplied by the broker. Do not allocate based on
+        // its claimed size before any object bytes have arrived.
+        let mut content = Vec::new();
         let _ = file.read_to_end(&mut content).await?;
 
         Ok(content)

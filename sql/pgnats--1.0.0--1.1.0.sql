@@ -24,7 +24,7 @@ EXECUTE FUNCTION pgnats.cleanup_subscriptions_on_drop();
 DROP FUNCTION "nats_subscribe"(TEXT, TEXT);
 
 /* <begin connected objects> */
--- src/api/nats.rs:568
+-- src/api/nats.rs:566
 -- pgnats::api::nats::nats_subscribe
 CREATE  FUNCTION "nats_subscribe"(
 	"subject" TEXT, /* alloc::string::String */

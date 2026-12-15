@@ -3,7 +3,7 @@ use pgrx::pg_sys;
 use pgrx::{name, pg_extern};
 
 use super::conv::map_server_info;
-use crate::{ctx::CTX, impl_nats_publish, impl_nats_request, utils::resolve_bytea_name};
+use crate::{impl_nats_publish, impl_nats_request, utils::resolve_bytea_name};
 
 #[cfg(feature = "kv")]
 use crate::{impl_nats_get, impl_nats_put};
@@ -158,7 +158,9 @@ impl_nats_publish! {
 /// ```
 #[pg_extern]
 pub fn nats_publish_flush() -> anyhow::Result<()> {
-    CTX.with_borrow_mut(|ctx| ctx.rt.block_on(async { ctx.nats_connection.flush().await }))
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(&ctx.rt, async { ctx.nats_connection.flush().await })
+    })
 }
 
 /// Publishes a raw binary message to a JetStream stream *without* waiting
@@ -174,6 +176,12 @@ pub fn nats_publish_flush() -> anyhow::Result<()> {
 /// backend session. Call `nats_publish_stream_flush()` before your
 /// transaction commits (or before treating the publish as done at all) to
 /// get the actual delivery guarantee.
+///
+/// If the transaction rolls back, its queued acks are discarded unchecked
+/// (the messages themselves were already sent; a rollback cannot recall
+/// them), so their failures cannot fail a later transaction. A commit
+/// keeps them queued for a later flush. Rolling back to a savepoint
+/// discards nothing.
 ///
 /// # Arguments
 /// * `subject` - NATS subject to publish to (must be covered by an existing stream)
@@ -191,8 +199,9 @@ pub fn nats_publish_binary_stream_async(
     payload: Vec<u8>,
     headers: ::pgrx::default!(Option<pgrx::JsonB>, "NULL"),
 ) -> anyhow::Result<()> {
-    CTX.with_borrow_mut(|ctx| {
-        ctx.rt.block_on(async {
+    crate::ctx::discard_pending_acks_on_abort();
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(&ctx.rt, async {
             let res = ctx
                 .nats_connection
                 .publish_stream_async(subject, payload, headers.map(|h| h.0))
@@ -221,9 +230,10 @@ pub fn nats_publish_binary_stream_async(
 /// ```
 #[pg_extern]
 pub fn nats_publish_stream_flush() -> anyhow::Result<i64> {
-    CTX.with_borrow_mut(|ctx| {
-        ctx.rt
-            .block_on(async { ctx.nats_connection.flush_stream_acks().await })
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(&ctx.rt, async {
+            ctx.nats_connection.flush_stream_acks().await
+        })
     })
     .map(|v| v.try_into().unwrap_or(i64::MAX))
 }
@@ -234,7 +244,10 @@ impl_nats_request! {
     /// # Arguments
     /// * `subject` - NATS subject to send request to
     /// * `payload` - Binary request data as `Vec<u8>`
-    /// * `timeout` - Optional maximum duration to wait for response in ms
+    /// * `timeout` - Optional maximum duration to wait for response in ms.
+    ///   A value `<= 0` is rejected; a value greater than
+    ///   `pgnats.request_timeout_max_ms` is clamped to that cap; `NULL` is
+    ///   bounded by the cap as well (see `pgnats.request_timeout_max_ms`).
     ///
     /// # Returns
     /// * `Ok(Vec<u8>)` - Binary response data on success
@@ -253,7 +266,10 @@ impl_nats_request! {
     /// # Arguments
     /// * `subject` - NATS subject to send request to
     /// * `payload` - Text request data as `String`
-    /// * `timeout` - Optional maximum duration to wait for response in ms
+    /// * `timeout` - Optional maximum duration to wait for response in ms.
+    ///   A value `<= 0` is rejected; a value greater than
+    ///   `pgnats.request_timeout_max_ms` is clamped to that cap; `NULL` is
+    ///   bounded by the cap as well (see `pgnats.request_timeout_max_ms`).
     ///
     /// # Returns
     /// * `Ok(String)` - Text response on success
@@ -272,7 +288,10 @@ impl_nats_request! {
     /// # Arguments
     /// * `subject` - NATS subject to send request to
     /// * `payload` - JSON request data as `pgrx::Json`
-    /// * `timeout` - Optional maximum duration to wait for response in ms
+    /// * `timeout` - Optional maximum duration to wait for response in ms.
+    ///   A value `<= 0` is rejected; a value greater than
+    ///   `pgnats.request_timeout_max_ms` is clamped to that cap; `NULL` is
+    ///   bounded by the cap as well (see `pgnats.request_timeout_max_ms`).
     ///
     /// # Returns
     /// * `Ok(pgrx::Json)` - JSON response on success
@@ -291,7 +310,10 @@ impl_nats_request! {
     /// # Arguments
     /// * `subject` - NATS subject to send request to
     /// * `payload` - Binary JSON request data as `pgrx::JsonB`
-    /// * `timeout` - Optional maximum duration to wait for response in ms
+    /// * `timeout` - Optional maximum duration to wait for response in ms.
+    ///   A value `<= 0` is rejected; a value greater than
+    ///   `pgnats.request_timeout_max_ms` is clamped to that cap; `NULL` is
+    ///   bounded by the cap as well (see `pgnats.request_timeout_max_ms`).
     ///
     /// # Returns
     /// * `Ok(pgrx::JsonB)` - Binary JSON response on success
@@ -351,8 +373,9 @@ impl_nats_put! {
 #[cfg(feature = "kv")]
 #[pg_extern]
 pub fn nats_put_binary_async(bucket: String, key: &str, data: Vec<u8>) -> anyhow::Result<()> {
-    CTX.with_borrow_mut(|ctx| {
-        ctx.rt.block_on(async {
+    crate::ctx::discard_pending_acks_on_abort();
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(&ctx.rt, async {
             let res = ctx.nats_connection.put_value_async(bucket, key, data).await;
             tokio::task::yield_now().await;
             res
@@ -509,9 +532,8 @@ impl_nats_get! {
 #[cfg(feature = "kv")]
 #[pg_extern]
 pub fn nats_delete_value(bucket: String, key: &str) -> anyhow::Result<()> {
-    CTX.with_borrow_mut(|ctx| {
-        ctx.rt
-            .block_on(ctx.nats_connection.delete_value(bucket, key))
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(&ctx.rt, ctx.nats_connection.delete_value(bucket, key))
     })
 }
 
@@ -549,9 +571,8 @@ pub fn nats_get_server_info() -> anyhow::Result<
         ),
     >,
 > {
-    CTX.with_borrow_mut(|ctx| {
-        ctx.rt
-            .block_on(ctx.nats_connection.get_server_info())
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(&ctx.rt, ctx.nats_connection.get_server_info())
             .map(|v| map_server_info(std::iter::once(v)))
     })
 }
@@ -572,7 +593,9 @@ pub fn nats_get_server_info() -> anyhow::Result<
 #[pg_extern]
 #[cfg(feature = "object_store")]
 pub fn nats_get_file(store: String, name: &str) -> anyhow::Result<Vec<u8>> {
-    CTX.with_borrow_mut(|ctx| ctx.rt.block_on(ctx.nats_connection.get_file(store, name)))
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(&ctx.rt, ctx.nats_connection.get_file(store, name))
+    })
 }
 
 /// Uploads a file to the NATS object store.
@@ -592,9 +615,11 @@ pub fn nats_get_file(store: String, name: &str) -> anyhow::Result<Vec<u8>> {
 #[pg_extern]
 #[cfg(feature = "object_store")]
 pub fn nats_put_file(store: String, name: &str, content: Vec<u8>) -> anyhow::Result<()> {
-    CTX.with_borrow_mut(|ctx| {
-        ctx.rt
-            .block_on(ctx.nats_connection.put_file(store, name, content))
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(
+            &ctx.rt,
+            ctx.nats_connection.put_file(store, name, content),
+        )
     })
 }
 
@@ -614,9 +639,8 @@ pub fn nats_put_file(store: String, name: &str, content: Vec<u8>) -> anyhow::Res
 #[pg_extern]
 #[cfg(feature = "object_store")]
 pub fn nats_delete_file(store: String, name: &str) -> anyhow::Result<()> {
-    CTX.with_borrow_mut(|ctx| {
-        ctx.rt
-            .block_on(ctx.nats_connection.delete_file(store, name))
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(&ctx.rt, ctx.nats_connection.delete_file(store, name))
     })
 }
 
@@ -658,9 +682,8 @@ pub fn nats_get_file_info(
         ),
     >,
 > {
-    CTX.with_borrow_mut(|ctx| {
-        ctx.rt
-            .block_on(ctx.nats_connection.get_file_info(store, name))
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(&ctx.rt, ctx.nats_connection.get_file_info(store, name))
             .map(|v| super::conv::map_object_info(std::iter::once(v)))
     })
 }
@@ -700,11 +723,38 @@ pub fn nats_get_file_list(
         ),
     >,
 > {
-    CTX.with_borrow_mut(|ctx| {
-        ctx.rt
-            .block_on(ctx.nats_connection.get_file_list(store))
-            .map(|v| super::conv::map_object_info(v))
+    crate::ctx::with_authorized_context(|ctx| {
+        crate::ctx::block_on_interruptible(&ctx.rt, ctx.nats_connection.get_file_list(store))
+            .map(super::conv::map_object_info)
     })
+}
+
+/// Submit a subscription control message to the launcher.
+///
+/// A backend submit uses the interruptible, bounded retry path. A reentrant
+/// submit made from inside a callback (the subscriber worker's main thread)
+/// uses a single nonblocking `try_send`: it never sleeps or retries, so a full
+/// launcher bus returns a clear overload error (SQLSTATE 53400) instead of
+/// re-entering the cycle that caused the original deadlock. In both cases the
+/// subscription is *submitted*, not installed before the call returns.
+#[cfg(feature = "sub")]
+fn submit_to_launcher(msg: crate::bgw::launcher::message::LauncherMessage) -> anyhow::Result<()> {
+    use crate::bgw::launcher::{
+        enqueue_result, send_message_to_launcher_nonblocking, send_message_to_launcher_with_retry,
+    };
+
+    if crate::bgw::subscriber::on_worker_main_thread() {
+        enqueue_result(send_message_to_launcher_nonblocking(
+            &crate::bgw::LAUNCHER_MESSAGE_BUS,
+            msg,
+        ))
+    } else {
+        enqueue_result(send_message_to_launcher_with_retry(
+            &crate::bgw::LAUNCHER_MESSAGE_BUS,
+            msg,
+            std::time::Duration::from_secs(5),
+        ))
+    }
 }
 
 /// Subscribes to a NATS subject and associates it with a PostgreSQL callback function.
@@ -731,6 +781,7 @@ pub fn nats_get_file_list(
 #[pg_extern]
 #[cfg(feature = "sub")]
 pub fn nats_subscribe(subject: String, fn_oid: pg_sys::Oid) -> anyhow::Result<()> {
+    crate::security::require_superuser();
     // SAFETY: Calling Postgres backend function which takes no arguments,
     // has no side effects, and does not rely on any Rust-managed memory.
     // Safe as long as we are running inside a valid Postgres backend process.
@@ -741,19 +792,14 @@ pub fn nats_subscribe(subject: String, fn_oid: pg_sys::Oid) -> anyhow::Result<()
     let fn_name = resolve_bytea_name(fn_oid)?
         .ok_or_else(|| anyhow::anyhow!("Failed to get function name"))?;
 
-    crate::bgw::launcher::send_message_to_launcher_with_retry(
-        &crate::bgw::LAUNCHER_MESSAGE_BUS,
-        crate::bgw::launcher::message::LauncherMessage::Subscribe {
-            // SAFETY: `MyDatabaseId` is a Postgres backend global which is initialized
-            // before extension code is executed. Postgres backends are single-threaded,
-            // and this variable is immutable after initialization.
-            db_oid: unsafe { pgrx::pg_sys::MyDatabaseId }.to_u32(),
-            subject,
-            fn_name,
-        },
-        5,
-        std::time::Duration::from_secs(1),
-    )
+    submit_to_launcher(crate::bgw::launcher::message::LauncherMessage::Subscribe {
+        // SAFETY: `MyDatabaseId` is a Postgres backend global which is initialized
+        // before extension code is executed. Postgres backends are single-threaded,
+        // and this variable is immutable after initialization.
+        db_oid: unsafe { pgrx::pg_sys::MyDatabaseId }.to_u32(),
+        subject,
+        fn_name,
+    })
 }
 
 /// Unsubscribes from a NATS subject and removes the associated PostgreSQL callback function.
@@ -775,6 +821,7 @@ pub fn nats_subscribe(subject: String, fn_oid: pg_sys::Oid) -> anyhow::Result<()
 #[pg_extern]
 #[cfg(feature = "sub")]
 pub fn nats_unsubscribe(subject: String, fn_oid: pg_sys::Oid) -> anyhow::Result<()> {
+    crate::security::require_superuser();
     // SAFETY: Calling Postgres backend function which takes no arguments,
     // has no side effects, and does not rely on any Rust-managed memory.
     // Safe as long as we are running inside a valid Postgres backend process.
@@ -785,8 +832,7 @@ pub fn nats_unsubscribe(subject: String, fn_oid: pg_sys::Oid) -> anyhow::Result<
     let fn_name = resolve_bytea_name(fn_oid)?
         .ok_or_else(|| anyhow::anyhow!("Failed to get function name"))?;
 
-    crate::bgw::launcher::send_message_to_launcher_with_retry(
-        &crate::bgw::LAUNCHER_MESSAGE_BUS,
+    submit_to_launcher(
         crate::bgw::launcher::message::LauncherMessage::Unsubscribe {
             // SAFETY: `MyDatabaseId` is a Postgres backend global which is initialized
             // before extension code is executed. Postgres backends are single-threaded,
@@ -795,7 +841,5 @@ pub fn nats_unsubscribe(subject: String, fn_oid: pg_sys::Oid) -> anyhow::Result<
             subject,
             fn_name,
         },
-        5,
-        std::time::Duration::from_secs(1),
     )
 }
