@@ -244,6 +244,7 @@ PGPASSWORD/PGDATABASE/...), same as psql; override with --dsn if needed.
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -348,6 +349,21 @@ def parse_args():
                          "*loss* for every format except Ion, since the GROUP BY/jsonb "
                          "construction cost outweighs the encoder-level saving. Requires "
                          "pg_zerialize >= 1.12 for 'native'.")
+    p.add_argument("--batch-grouping", choices=("exact", "pages"), default="exact",
+                    help="Only meaningful with --batch-size > 1, native --batch-encoding and the "
+                         "parallel path (--workers > 1 or --target-rate). 'exact' (default) cuts "
+                         "each subject's rows into batches of exactly --batch-size, which needs "
+                         "row_number() OVER (PARTITION BY subject) - a sort of every row. 'pages' "
+                         "skips that sort: it batches each subject's rows by physical page range "
+                         "(ctid), with a page width per subject sized from a 1%% sample so that "
+                         "batches hold roughly 2/3 to all of --batch-size rows (per-page variance "
+                         "can add a few %%). Subjects too rare to fill a batch within one chunk "
+                         "of ~400 pages send one smaller batch per chunk, so expect somewhat more "
+                         "messages than 'exact' (+17%% on 60M rows with the real NYSE exchange "
+                         "mix). Each worker runs its range as a series of such chunks. Rows keep "
+                         "physical order within a batch. Measured on those 60M rows, msgpack, "
+                         "--batch-size 500: 1.3-1.5x the rows/s of 'exact' at 4-24 workers "
+                         "(24.3M vs 17.6M rows/s at 24).")
     p.add_argument("--workers", type=int, default=1,
                     help="Split --sql's rows across N parallel SQL connections instead of one "
                          "(opt-in, default: 1 = off), each publishing its own share "
@@ -1009,6 +1025,197 @@ def build_native_columnar_publish_query(user_sql, limit, fmt, subject_columns, s
     return sql.SQL("SELECT {} FROM ({}) AS g").format(select_list, grouped)
 
 
+class PagePlan:
+    """How --batch-grouping pages cuts batches: `widths` maps a subject (tuple of
+    its columns' text values) to its batch width in pages, `default_width` is
+    used for subjects not listed (rare or unsampled ones) and equals
+    `chunk_pages`, the statement size. Every width divides chunk_pages."""
+
+    def __init__(self, widths, default_width, chunk_pages):
+        self.widths = widths
+        self.default_width = default_width
+        self.chunk_pages = chunk_pages
+
+    def describe(self):
+        listed = ", ".join(
+            f"{'/'.join('NULL' if v is None else v for v in k)}={w}"
+            for k, w in sorted(self.widths.items(), key=lambda kv: kv[1])[:6]
+        )
+        more = f", ... ({len(self.widths)} listed)" if len(self.widths) > 6 else ""
+        return (f"chunks of {self.chunk_pages} page(s); batch width in pages per subject: {listed}{more}; "
+                f"other subjects: {self.default_width}")
+
+
+def build_native_page_batched_publish_query(table_name, page_lo, page_hi, fmt, subject_columns,
+                                            subject_expr, plan, verify,
+                                            publish_fn="nats_publish_binary"):
+    """--batch-grouping pages: like build_native_columnar_publish_query(), but a
+    batch is one subject's rows within a range of physical pages (that subject's
+    width in `plan`) instead of exactly --batch-size rows, so no row_number()
+    window - and no sort of every row - is needed; it is one hash aggregate over
+    the chunk's ctid range.
+
+    Rows reach rows_to_<fmt>_columnar() as `LATERAL (SELECT t.*) src` - an
+    anonymous record with the table's column names, the same kind of value the
+    exact path's subquery whole-row reference produces. Aggregating the table's
+    own named row type (array_agg(t)) gives the same document but measured about
+    2x slower to encode with pg_zerialize 1.12.
+    """
+    subject_cols = sql.SQL(", ").join(
+        sql.SQL("src.{c} AS {c}").format(c=sql.Identifier(c)) for c in subject_columns
+    )
+    group_cols = sql.SQL(", ").join(sql.SQL("src.{}").format(sql.Identifier(c)) for c in subject_columns)
+    rows_to_fmt_columnar_name = "rows_to_arrow" if fmt == "arrow" else f"rows_to_{fmt}_columnar"
+    to_jsonb_name = "arrow_to_jsonb" if fmt == "arrow" else f"{fmt}_to_jsonb"
+
+    width_expr = sql.Literal(plan.default_width)
+    width_join = sql.SQL("")
+    ordered = sorted(plan.widths.items(), key=lambda kv: kv[1])
+    if ordered and len(ordered) <= PAGE_CASE_MAX_SUBJECTS:
+        # Per-subject width as a CASE, busiest subjects (narrowest widths) first
+        # so most rows match early; measured faster than joining a VALUES list
+        # for the NYSE exchange mix (26.1M vs 20.2-24.3M rows/s, 60M rows, 24
+        # workers). NULL subjects never match and use the default width.
+        whens = sql.SQL(" ").join(
+            sql.SQL("WHEN {cond} THEN {w}").format(
+                cond=sql.SQL(" AND ").join(
+                    sql.SQL("src.{c}::text = {v}").format(c=sql.Identifier(c), v=sql.Literal(v))
+                    for c, v in zip(subject_columns, key)
+                ),
+                w=sql.Literal(w),
+            )
+            for key, w in ordered
+        )
+        width_expr = sql.SQL("(CASE {} ELSE {} END)").format(whens, sql.Literal(plan.default_width))
+    elif ordered:
+        # Many subjects: a CASE would test them one by one for every row, so
+        # hash-join a VALUES list instead (constant cost per row). NULL
+        # subjects never match and use the default width.
+        key_names = [sql.Identifier(f"_k{i}") for i in range(len(subject_columns))]
+        values = sql.SQL(", ").join(
+            sql.SQL("({})").format(sql.SQL(", ").join([sql.Literal(v) for v in key] + [sql.Literal(w)]))
+            for key, w in ordered
+        )
+        on = sql.SQL(" AND ").join(
+            sql.SQL("m.{k} = src.{c}::text").format(k=k, c=sql.Identifier(c))
+            for k, c in zip(key_names, subject_columns)
+        )
+        width_join = sql.SQL(" LEFT JOIN (VALUES {values}) AS m({keys}, _w) ON {on}").format(
+            values=values, keys=sql.SQL(", ").join(key_names), on=on
+        )
+        width_expr = sql.SQL("coalesce(m._w, {})").format(sql.Literal(plan.default_width))
+
+    grouped = sql.SQL(
+        "SELECT {subj}, count(*) AS _e2e_batch_rows, "
+        "{rows_to_fmt_columnar}(array_agg(src)) AS _e2e_payload "
+        "FROM {table} t CROSS JOIN LATERAL (SELECT t.*) src{width_join} WHERE {filter} "
+        "GROUP BY {group_cols}, floor((t.ctid::text::point)[0] / {width})"
+    ).format(
+        subj=subject_cols,
+        rows_to_fmt_columnar=sql.Identifier(rows_to_fmt_columnar_name),
+        table=sql.Identifier(table_name),
+        width_join=width_join,
+        filter=_ctid_filter(page_lo, page_hi),
+        group_cols=group_cols,
+        width=width_expr,
+    )
+
+    cols = []
+    if verify:
+        cols.append(sql.SQL("{}(g._e2e_payload) AS _e2e_ref").format(sql.Identifier(to_jsonb_name)))
+    cols.append(sql.SQL("octet_length(g._e2e_payload) AS _e2e_bytes"))
+    cols.append(sql.SQL("g._e2e_batch_rows"))
+    cols.append(sql.SQL("{}({}, g._e2e_payload) AS _e2e_pub").format(sql.Identifier(publish_fn), subject_expr))
+    select_list = sql.SQL(", ").join(cols)
+    return sql.SQL("SELECT {} FROM ({}) AS g").format(select_list, grouped)
+
+
+# Target statement size for --batch-grouping pages, in pages. One statement over
+# a whole worker range has to hold every row of it in its hash aggregate until
+# the scan ends; with many workers those working sets contend for the shared CPU
+# cache and memory bandwidth. Measured on 60M rows (24-thread Ryzen 9 7900X),
+# whole range vs ~400-page chunks: 12.9M -> 19.0M rows/s at 12 workers, 16.9M ->
+# 28.2M at 24; 200-page chunks were slower again (per-statement overhead).
+PAGE_CHUNK_TARGET_PAGES = 400
+
+# Up to this many subjects with their own width, look widths up with a CASE;
+# beyond it, with a hash-joined VALUES list (see the page batching builder).
+PAGE_CASE_MAX_SUBJECTS = 32
+
+
+def plan_page_batches(conn, table_name, subject_columns, batch_size, total_rows):
+    """PagePlan for --batch-grouping pages, from a 1% page sample.
+
+    The busiest subject gets `base` = batch_size / (rows per page x its share)
+    pages per batch. The chunk is base x M pages, M the number from
+    _CHUNK_MULTIPLES (all with many divisors) that brings the chunk closest to
+    PAGE_CHUNK_TARGET_PAGES. Every other subject gets base x d pages, d the
+    largest divisor of M that still fits batch_size rows by its own share, so
+    widths divide the chunk (chunk edges never split a batch) and batches hold
+    roughly 2/3 to all of batch_size. Subjects whose width would reach the
+    chunk size are left out of the list and use it as the default."""
+    subject_list = sql.SQL(", ").join(sql.SQL("{}::text").format(sql.Identifier(c)) for c in subject_columns)
+    with conn.cursor() as cur:
+        cur.execute(
+            sql.SQL(
+                "SELECT {s}, count(*) FROM {t} TABLESAMPLE SYSTEM (1) REPEATABLE (42) GROUP BY {s}"
+            ).format(t=sql.Identifier(table_name), s=subject_list)
+        )
+        sample = [(tuple(r[:-1]), int(r[-1])) for r in cur.fetchall()]
+        cur.execute(
+            sql.SQL("SELECT pg_relation_size({tl}) / current_setting('block_size')::bigint").format(
+                tl=sql.Literal(table_name)
+            )
+        )
+        total_pages = int(cur.fetchone()[0] or 0)
+    sampled_rows = sum(n for _, n in sample)
+    if not total_rows or not total_pages or not sampled_rows:
+        return PagePlan({}, PAGE_CHUNK_TARGET_PAGES, PAGE_CHUNK_TARGET_PAGES)
+    rows_per_page = int(total_rows) / total_pages
+
+    def ideal_width(n):
+        return batch_size / (rows_per_page * n / sampled_rows)
+
+    base = max(1, int(ideal_width(max(n for _, n in sample))))
+    multiple = min(_CHUNK_MULTIPLES, key=lambda m: abs(math.log(base * m / PAGE_CHUNK_TARGET_PAGES)))
+    chunk_pages = base * multiple
+    divisors = [d for d in range(1, multiple + 1) if multiple % d == 0]
+    widths = {}
+    for key, n in sample:
+        if any(v is None for v in key):
+            continue
+        d = max(d for d in divisors if d == 1 or base * d <= ideal_width(n))
+        if d < multiple:
+            widths[key] = base * d
+    return PagePlan(widths, chunk_pages, chunk_pages)
+
+
+# Chunk sizes, in multiples of the busiest subject's batch width: numbers with
+# many divisors, so each subject's width can sit close to its ideal.
+_CHUNK_MULTIPLES = (1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 30, 36, 48, 60, 120, 180, 240, 360, 720)
+
+
+def page_chunk_bounds(lo, hi, chunk_pages, total_pages):
+    """Splits one worker's page range [lo, hi) (hi None = open-ended, i.e. up
+    to the table's end, `total_pages`) into chunks cut at multiples of
+    `chunk_pages`, so chunk edges fall on batch edges (every width in the plan
+    divides chunk_pages) and don't split batches - only a worker's own range
+    edges can. The last chunk keeps an open-ended hi when the range does, so
+    pages added after total_pages was read are still covered."""
+    bounds = []
+    start = lo
+    while True:
+        end = (start // chunk_pages + 1) * chunk_pages
+        if hi is not None and end >= hi:
+            bounds.append((start, hi))
+            return bounds
+        if hi is None and end >= total_pages:
+            bounds.append((start, None))
+            return bounds
+        bounds.append((start, end))
+        start = end
+
+
 def build_batched_count_query(publish_query):
     # Same reasoning as build_count_query(), extended with sum(_e2e_batch_rows)
     # since count(*) here counts *batches* (messages), not rows.
@@ -1136,15 +1343,20 @@ def build_worker_source_sql(conn, table_name, page_lo, page_hi):
     construction identical to the single-connection path's, so batching
     logic doesn't need a parallel-aware variant.
     """
+    composed = sql.SQL("SELECT * FROM {table} t WHERE {filter}").format(
+        table=sql.Identifier(table_name), filter=_ctid_filter(page_lo, page_hi)
+    )
+    return composed.as_string(conn)
+
+
+def _ctid_filter(page_lo, page_hi):
+    """`t.ctid >= (lo,0) [AND t.ctid < (hi,0)]` for one worker's page range."""
     ctid_filter = sql.SQL("t.ctid >= {lo}::text::tid").format(lo=sql.Literal(f"({page_lo},0)"))
     if page_hi is not None:
         ctid_filter = sql.SQL("{lo} AND t.ctid < {hi}::text::tid").format(
             lo=ctid_filter, hi=sql.Literal(f"({page_hi},0)")
         )
-    composed = sql.SQL("SELECT * FROM {table} t WHERE {filter}").format(
-        table=sql.Identifier(table_name), filter=ctid_filter
-    )
-    return composed.as_string(conn)
+    return ctid_filter
 
 
 def _select_publish_fn(args):
@@ -1159,6 +1371,11 @@ def build_worker_publish_query(conn, args, fmt, subject_columns, subject_expr, a
                                 table_name, page_lo, page_hi, batching, verify):
     worker_sql = build_worker_source_sql(conn, table_name, page_lo, page_hi)
     publish_fn = _select_publish_fn(args)
+    if batching and args.batch_grouping == "pages":
+        return build_native_page_batched_publish_query(
+            table_name, page_lo, page_hi, fmt, subject_columns, subject_expr,
+            args.page_plan, verify, publish_fn=publish_fn
+        )
     if batching and args.batch_encoding == "native":
         return build_native_columnar_publish_query(
             worker_sql, None, fmt, subject_columns, subject_expr, args.batch_size, verify,
@@ -1214,32 +1431,38 @@ def run_parallel_worker(dsn, query, batching, verify, worker_id, jetstream_async
     (cursor.stream()) row-by-row in that case, same as the
     single-connection path.
     """
+    # `query` is one query, or (--batch-grouping pages) a list of chunk queries
+    # run in order on this connection - see page_chunk_bounds().
+    queries = query if isinstance(query, list) else [query]
     conn = psycopg.connect(dsn, autocommit=True)
     try:
         t0 = time.perf_counter()
         reference = [] if verify else None
+        rows = 0
+        batches = 0
+        total_bytes = 0
         with conn.cursor() as cur:
-            if verify:
-                rows = 0
-                batches = 0
-                total_bytes = 0
-                for row in cur.stream(query):
-                    ref, nbytes, batch_rows = _unpack_worker_row(row, batching, verify)
-                    reference.append(canonical(ref))
-                    total_bytes += nbytes
-                    rows += batch_rows
-                    batches += 1
-            else:
-                count_query = build_batched_count_query(query) if batching else build_count_query(query)
-                cur.execute(count_query)
-                if batching:
-                    batches, rows, total_bytes, _min_b, _max_b = cur.fetchone()
-                    rows = int(rows) if rows is not None else 0
+            for q in queries:
+                if verify:
+                    for row in cur.stream(q):
+                        ref, nbytes, batch_rows = _unpack_worker_row(row, batching, verify)
+                        reference.append(canonical(ref))
+                        total_bytes += nbytes
+                        rows += batch_rows
+                        batches += 1
                 else:
-                    rows, total_bytes, _avg_b, _min_b, _max_b = cur.fetchone()
-                    rows = rows or 0
-                    batches = rows
-                total_bytes = int(total_bytes) if total_bytes is not None else 0
+                    count_query = build_batched_count_query(q) if batching else build_count_query(q)
+                    cur.execute(count_query)
+                    if batching:
+                        q_batches, q_rows, q_bytes, _min_b, _max_b = cur.fetchone()
+                        q_rows = int(q_rows) if q_rows is not None else 0
+                    else:
+                        q_rows, q_bytes, _avg_b, _min_b, _max_b = cur.fetchone()
+                        q_rows = q_rows or 0
+                        q_batches = q_rows
+                    rows += q_rows
+                    batches += q_batches or 0
+                    total_bytes += int(q_bytes) if q_bytes is not None else 0
             if jetstream_async:
                 # Not durable until flushed - see run_one_format()'s same
                 # comment. Included in "elapsed" for the same reason.
@@ -1347,6 +1570,9 @@ def run_one_format_parallel(conn, args, fmt, subject_columns, all_columns):
         bounds = ctid_page_bounds(conn, table_name, args.workers)
         print(f"  {total_rows} row(s) {'materialized' if owns_table else 'found'}, partitioning by "
               f"physical page range across {args.workers} worker(s)")
+        if batching and args.batch_grouping == "pages":
+            args.page_plan = plan_page_batches(conn, table_name, subject_columns, args.batch_size, total_rows)
+            print(f"  batching by page range: {args.page_plan.describe()}")
 
         step = 2
         if args.verify:
@@ -1405,11 +1631,24 @@ def run_one_format_parallel(conn, args, fmt, subject_columns, all_columns):
                 worker_results = [f.result() for f in futures]
             wall_secs = time.perf_counter() - t0
         else:
-            worker_queries = [
-                build_worker_publish_query(conn, args, fmt, subject_columns, subject_expr, all_columns,
-                                            table_name, lo, hi, batching, args.verify)
-                for lo, hi in bounds
-            ]
+            if batching and args.batch_grouping == "pages":
+                total_pages = get_relation_pages(conn, table_name)
+                worker_queries = [
+                    [
+                        build_worker_publish_query(conn, args, fmt, subject_columns, subject_expr, all_columns,
+                                                    table_name, c_lo, c_hi, batching, args.verify)
+                        for c_lo, c_hi in page_chunk_bounds(
+                            lo, hi, args.page_plan.chunk_pages, total_pages
+                        )
+                    ]
+                    for lo, hi in bounds
+                ]
+            else:
+                worker_queries = [
+                    build_worker_publish_query(conn, args, fmt, subject_columns, subject_expr, all_columns,
+                                                table_name, lo, hi, batching, args.verify)
+                    for lo, hi in bounds
+                ]
             t0 = time.perf_counter()
             with ThreadPoolExecutor(max_workers=args.workers) as ex:
                 futures = [
@@ -1854,6 +2093,12 @@ def main():
                  "See --jetstream's help for the full explanation.")
     if args.jetstream_async and not args.jetstream:
         sys.exit("error: --jetstream-async requires --jetstream")
+    if args.batch_grouping == "pages":
+        if args.batch_size <= 1 or args.batch_encoding != "native":
+            sys.exit("error: --batch-grouping pages requires --batch-size > 1 and --batch-encoding native")
+        if args.workers <= 1 and not args.target_rate:
+            sys.exit("error: --batch-grouping pages requires the parallel path (--workers > 1 or "
+                     "--target-rate), which partitions a real table by page range")
 
     conn = psycopg.connect(args.dsn, autocommit=True)
 
