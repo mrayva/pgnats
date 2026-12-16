@@ -77,7 +77,10 @@ instead of a row object. Two ways to build that batch document, chosen with
   - "native" (default): pg_zerialize's rows_to_<fmt>_columnar(anyarray) -
     deforms each row's tuple directly in C++ and writes columns straight
     into the target format, no jsonb intermediate. Requires pg_zerialize
-    >= 1.12.
+    >= 1.12. On 1.13 and later it uses <fmt>_columnar_agg(names, c1, c2,
+    ...) instead, which builds the same document from the column values
+    without a row value and an array per row; with --batch-grouping pages,
+    1.14's tid_block(ctid) gives each row's page.
   - "jsonb": jsonb_build_object()+jsonb_agg() then <fmt>_from_jsonb() - the
     original implementation, kept for comparison. Column alignment across
     the batch (col1[i] and col2[i] belonging to the same source row) is
@@ -962,8 +965,21 @@ def build_batched_publish_query(user_sql, limit, fmt, subject_columns, all_colum
     return sql.SQL("SELECT {} FROM ({}) AS g").format(select_list, grouped)
 
 
+def _columnar_agg_call(fmt, columns, ref, order_by=None):
+    """pg_zerialize >= 1.13's <fmt>_columnar_agg(names text[], VARIADIC "any"):
+    the same document as rows_to_<fmt>_columnar(array_agg(row)), built from
+    the column values without forming a row value and an array per row.
+    `ref` qualifies the columns (a FROM-item alias)."""
+    return sql.SQL("{fn}(ARRAY[{names}]::text[], {vals}{order})").format(
+        fn=sql.Identifier(f"{fmt}_columnar_agg"),
+        names=sql.SQL(", ").join(sql.Literal(c) for c in columns),
+        vals=sql.SQL(", ").join(sql.SQL("{}.{}").format(sql.Identifier(ref), sql.Identifier(c)) for c in columns),
+        order=sql.SQL(" ORDER BY {}").format(order_by) if order_by is not None else sql.SQL(""),
+    )
+
+
 def build_native_columnar_publish_query(user_sql, limit, fmt, subject_columns, subject_expr, batch_size, verify,
-                                         publish_fn="nats_publish_binary"):
+                                         publish_fn="nats_publish_binary", columns=None):
     """Same grouping/partitioning as build_batched_publish_query() (batches
     within each subject, never spanning rows that'd get different
     subjects), but builds the batch document via pg_zerialize's native
@@ -977,7 +993,9 @@ def build_native_columnar_publish_query(user_sql, limit, fmt, subject_columns, s
     _e2e_seq) is a single aggregate over the whole row, not N independent
     per-column aggregates, so there's no possibility of two columns
     disagreeing on row order the way jsonb_agg(col1)/jsonb_agg(col2) could
-    without matching explicit ORDER BYs.
+    without matching explicit ORDER BYs. The same holds for
+    <fmt>_columnar_agg(names, c1, c2, ... ORDER BY _e2e_seq), used instead
+    when `columns` (--sql's column names) is given, on pg_zerialize >= 1.13.
 
     `src` (the FROM-item alias) is referenced bare in the SELECT list to
     get each row's whole-row composite value - valid whether the
@@ -989,9 +1007,10 @@ def build_native_columnar_publish_query(user_sql, limit, fmt, subject_columns, s
     )
     subject_col_list = sql.SQL(", ").join(sql.Identifier(c) for c in subject_columns)
 
+    use_agg = columns is not None and fmt != "arrow"
     numbered = sql.SQL(
-        "SELECT *, src AS _e2e_row, row_number() OVER (PARTITION BY {}) AS _e2e_seq FROM ({}) AS src"
-    ).format(subject_col_list, limited)
+        "SELECT *{row}, row_number() OVER (PARTITION BY {}) AS _e2e_seq FROM ({}) AS src"
+    ).format(subject_col_list, limited, row=sql.SQL("") if use_agg else sql.SQL(", src AS _e2e_row"))
 
     batched = sql.SQL(
         "SELECT *, ((_e2e_seq - 1) / {}) AS _e2e_batch_id FROM ({}) AS numbered"
@@ -1005,13 +1024,17 @@ def build_native_columnar_publish_query(user_sql, limit, fmt, subject_columns, s
     rows_to_fmt_columnar_name = "rows_to_arrow" if fmt == "arrow" else f"rows_to_{fmt}_columnar"
     to_jsonb_name = "arrow_to_jsonb" if fmt == "arrow" else f"{fmt}_to_jsonb"
 
+    if use_agg:
+        payload = _columnar_agg_call(fmt, columns, "b", order_by=sql.SQL("_e2e_seq"))
+    else:
+        payload = sql.SQL("{}(array_agg(_e2e_row ORDER BY _e2e_seq))").format(
+            sql.Identifier(rows_to_fmt_columnar_name))
     grouped = sql.SQL(
-        "SELECT {subj}, count(*) AS _e2e_batch_rows, "
-        "{rows_to_fmt_columnar}(array_agg(_e2e_row ORDER BY _e2e_seq)) AS _e2e_payload "
+        "SELECT {subj}, count(*) AS _e2e_batch_rows, {payload} AS _e2e_payload "
         "FROM ({batched}) AS b GROUP BY {subj}, _e2e_batch_id"
     ).format(
         subj=subject_col_list,
-        rows_to_fmt_columnar=sql.Identifier(rows_to_fmt_columnar_name),
+        payload=payload,
         batched=batched,
     )
 
@@ -1048,7 +1071,8 @@ class PagePlan:
 
 def build_native_page_batched_publish_query(table_name, page_lo, page_hi, fmt, subject_columns,
                                             subject_expr, plan, verify,
-                                            publish_fn="nats_publish_binary"):
+                                            publish_fn="nats_publish_binary", columns=None,
+                                            use_tid_block=False):
     """--batch-grouping pages: like build_native_columnar_publish_query(), but a
     batch is one subject's rows within a range of physical pages (that subject's
     width in `plan`) instead of exactly --batch-size rows, so no row_number()
@@ -1061,11 +1085,19 @@ def build_native_page_batched_publish_query(table_name, page_lo, page_hi, fmt, s
     planner sometimes picks a sort + GroupAggregate over the hash aggregate
     (measured: 6.1 s vs 4.2 s for 10M rows at work_mem 4MB); the anonymous
     record kept the hash plan in every case tried.
+
+    With `columns` (the table's column names, pg_zerialize >= 1.13) the batch
+    is built by <fmt>_columnar_agg(names, t.c1, t.c2, ...) straight from the
+    table's columns instead, with no per-row record or array. With
+    `use_tid_block` (pg_zerialize >= 1.14) a row's page is tid_block(ctid)
+    rather than (ctid::text::point)[0], which prints the tid and parses it.
     """
+    use_agg = columns is not None and fmt != "arrow"
+    ref = sql.Identifier("t" if use_agg else "src")
     subject_cols = sql.SQL(", ").join(
-        sql.SQL("src.{c} AS {c}").format(c=sql.Identifier(c)) for c in subject_columns
+        sql.SQL("{r}.{c} AS {c}").format(r=ref, c=sql.Identifier(c)) for c in subject_columns
     )
-    group_cols = sql.SQL(", ").join(sql.SQL("src.{}").format(sql.Identifier(c)) for c in subject_columns)
+    group_cols = sql.SQL(", ").join(sql.SQL("{}.{}").format(ref, sql.Identifier(c)) for c in subject_columns)
     rows_to_fmt_columnar_name = "rows_to_arrow" if fmt == "arrow" else f"rows_to_{fmt}_columnar"
     to_jsonb_name = "arrow_to_jsonb" if fmt == "arrow" else f"{fmt}_to_jsonb"
 
@@ -1080,7 +1112,7 @@ def build_native_page_batched_publish_query(table_name, page_lo, page_hi, fmt, s
         whens = sql.SQL(" ").join(
             sql.SQL("WHEN {cond} THEN {w}").format(
                 cond=sql.SQL(" AND ").join(
-                    sql.SQL("src.{c}::text = {v}").format(c=sql.Identifier(c), v=sql.Literal(v))
+                    sql.SQL("{r}.{c}::text = {v}").format(r=ref, c=sql.Identifier(c), v=sql.Literal(v))
                     for c, v in zip(subject_columns, key)
                 ),
                 w=sql.Literal(w),
@@ -1098,7 +1130,7 @@ def build_native_page_batched_publish_query(table_name, page_lo, page_hi, fmt, s
             for key, w in ordered
         )
         on = sql.SQL(" AND ").join(
-            sql.SQL("m.{k} = src.{c}::text").format(k=k, c=sql.Identifier(c))
+            sql.SQL("m.{k} = {r}.{c}::text").format(k=k, r=ref, c=sql.Identifier(c))
             for k, c in zip(key_names, subject_columns)
         )
         width_join = sql.SQL(" LEFT JOIN (VALUES {values}) AS m({keys}, _w) ON {on}").format(
@@ -1106,19 +1138,29 @@ def build_native_page_batched_publish_query(table_name, page_lo, page_hi, fmt, s
         )
         width_expr = sql.SQL("coalesce(m._w, {})").format(sql.Literal(plan.default_width))
 
+    if use_agg:
+        payload = _columnar_agg_call(fmt, columns, "t")
+        lateral = sql.SQL("")
+    else:
+        payload = sql.SQL("{}(array_agg(src))").format(sql.Identifier(rows_to_fmt_columnar_name))
+        lateral = sql.SQL(" CROSS JOIN LATERAL (SELECT t.*) src")
+    # Both forms give the same batch: pages are >= 0, so integer division
+    # floors like floor() does on the float form.
+    page_batch = (sql.SQL("tid_block(t.ctid) / {}") if use_tid_block
+                  else sql.SQL("floor((t.ctid::text::point)[0] / {})"))
     grouped = sql.SQL(
-        "SELECT {subj}, count(*) AS _e2e_batch_rows, "
-        "{rows_to_fmt_columnar}(array_agg(src)) AS _e2e_payload "
-        "FROM {table} t CROSS JOIN LATERAL (SELECT t.*) src{width_join} WHERE {filter} "
-        "GROUP BY {group_cols}, floor((t.ctid::text::point)[0] / {width})"
+        "SELECT {subj}, count(*) AS _e2e_batch_rows, {payload} AS _e2e_payload "
+        "FROM {table} t{lateral}{width_join} WHERE {filter} "
+        "GROUP BY {group_cols}, {page_batch}"
     ).format(
         subj=subject_cols,
-        rows_to_fmt_columnar=sql.Identifier(rows_to_fmt_columnar_name),
+        payload=payload,
+        lateral=lateral,
         table=sql.Identifier(table_name),
         width_join=width_join,
         filter=_ctid_filter(page_lo, page_hi),
         group_cols=group_cols,
-        width=width_expr,
+        page_batch=page_batch.format(width_expr),
     )
 
     cols = []
@@ -1375,12 +1417,13 @@ def build_worker_publish_query(conn, args, fmt, subject_columns, subject_expr, a
     if batching and args.batch_grouping == "pages":
         return build_native_page_batched_publish_query(
             table_name, page_lo, page_hi, fmt, subject_columns, subject_expr,
-            args.page_plan, verify, publish_fn=publish_fn
+            args.page_plan, verify, publish_fn=publish_fn, columns=args.agg_columns,
+            use_tid_block=args.use_tid_block
         )
     if batching and args.batch_encoding == "native":
         return build_native_columnar_publish_query(
             worker_sql, None, fmt, subject_columns, subject_expr, args.batch_size, verify,
-            publish_fn=publish_fn
+            publish_fn=publish_fn, columns=args.agg_columns
         )
     if batching:
         return build_batched_publish_query(
@@ -1793,7 +1836,8 @@ def run_one_format(conn, args, fmt, subject_columns, all_columns):
     if batching and args.batch_encoding == "native":
         publish_query = build_native_columnar_publish_query(
             args.sql_stripped, args.limit, fmt, subject_columns,
-            subject_expr, args.batch_size, args.verify, publish_fn=publish_fn
+            subject_expr, args.batch_size, args.verify, publish_fn=publish_fn,
+            columns=args.agg_columns
         )
     elif batching:
         publish_query = build_batched_publish_query(
@@ -2102,6 +2146,21 @@ def main():
                      "--target-rate), which partitions a real table by page range")
 
     conn = psycopg.connect(args.dsn, autocommit=True)
+
+    # Native batching uses pg_zerialize's column aggregates from 1.13 and
+    # tid_block() from 1.14 when the installed version has them.
+    with conn.cursor() as cur:
+        cur.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_zerialize'")
+        row = cur.fetchone()
+    zerialize_version = tuple(int(x) for x in row[0].split(".")) if row else ()
+    args.agg_columns = None
+    if args.batch_size > 1 and args.batch_encoding == "native" and zerialize_version >= (1, 13):
+        args.agg_columns = introspect_columns(conn, args.sql_stripped)
+    args.use_tid_block = zerialize_version >= (1, 14)
+    if args.batch_size > 1 and args.batch_encoding == "native":
+        print(f"pg_zerialize {'.'.join(map(str, zerialize_version)) or '(not installed)'}: batches via "
+              + ("<fmt>_columnar_agg" if args.agg_columns is not None else "rows_to_<fmt>_columnar")
+              + (", pages via tid_block()" if args.batch_grouping == "pages" and args.use_tid_block else ""))
 
     all_columns = None
     if args.batch_size > 1 and args.batch_encoding == "jsonb":
