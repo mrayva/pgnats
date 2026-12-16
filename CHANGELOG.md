@@ -8,6 +8,16 @@ additions (fork 1.1.1 to 1.1.5 below; those fork releases branched off upstream 
 
 ### Fixed
 
+* Messages published just before a session ends are no longer lost. The exit
+  callback that flushes and closes a backend's NATS connection was registered in
+  `_PG_init`, which with `shared_preload_libraries` runs in the postmaster, whose
+  exit callbacks every backend clears at startup, so it never ran; and it only
+  queued async-nats's drain without waiting for buffered messages to be written.
+  About 1 in 100 short sessions that published 30 messages and exited lost all of
+  them. Each process now registers the callback when it first uses NATS, and it
+  waits up to 2 seconds for buffered messages to be written (skipped when the
+  client is not connected, so exit and shutdown are not delayed while NATS is down).
+
 * Query cancel, `statement_timeout` and `pg_terminate_backend()` now stop every pgnats
   call that waits on NATS, within about 50 ms. Before, a backend waiting on an
   unreachable server (`nats_publish_flush()`, a request, a JetStream or KV call, or a

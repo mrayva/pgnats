@@ -241,6 +241,9 @@ pub(crate) fn with_authorized_context<R>(f: impl FnOnce(&mut Context) -> R) -> R
 // documents elsewhere), not a real worker_threads effect. Kept at 2.
 #[allow(clippy::expect_used)]
 fn create_context() -> Context {
+    // First use of NATS in this process: from now on it has a connection to
+    // flush and close at exit.
+    crate::init::register_exit_callback();
     Context {
         nats_connection: NatsClient::new(None, || fetch_config(FDW_EXTENSION_NAME)),
         rt: tokio::runtime::Builder::new_multi_thread()

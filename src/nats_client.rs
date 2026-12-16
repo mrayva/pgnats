@@ -70,6 +70,12 @@ async fn drain_stream_acks(
     Ok(count)
 }
 
+
+/// How long closing a connection (backend exit, config change) waits for
+/// async-nats to write messages that are still buffered; see
+/// [`NatsClient::invalidate_connection`].
+const FLUSH_ON_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub struct NatsClient {
     connection: Option<Client>,
     jetstream: Option<Context>,
@@ -389,6 +395,19 @@ impl NatsClient {
         }
 
         if let Some(conn) = connection {
+            // Client::drain() only queues a drain command for async-nats's
+            // connection task and returns at once; it does not wait for that
+            // task to write what is still buffered. On backend exit the
+            // runtime is gone right after this, so without an explicit,
+            // awaited flush the last messages a session published could be
+            // lost (measured: 2-7 of every 300 short psql sessions that each
+            // published 30 messages lost all of them). Bounded so that exit
+            // or a config change is not held up for long by a stalled server,
+            // and skipped when the client is not connected: those messages
+            // could not be sent anyway, and a flush would wait for a reconnect.
+            if conn.connection_state() == async_nats::connection::State::Connected {
+                let _ = tokio::time::timeout(FLUSH_ON_CLOSE_TIMEOUT, conn.flush()).await;
+            }
             let _ = conn.drain().await;
         }
     }
