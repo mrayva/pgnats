@@ -1402,6 +1402,23 @@ def _ctid_filter(page_lo, page_hi):
     return ctid_filter
 
 
+# --batch-grouping pages relies on the hash aggregate feeding each batch its
+# rows in scan (physical) order. The planner often prefers sort +
+# GroupAggregate here instead (it can't estimate the page expression, so it
+# expects one group per row), and PostgreSQL's sort is not stable: measured,
+# every batch of a 396-page chunk came out with its rows shuffled. That plan
+# is also slower (about 67 ms vs 58 ms per chunk), so the workers turn sort
+# plans off, and parallel plans, whose partial aggregates would interleave
+# rows the same way.
+PAGE_WORKER_SESSION_SETTINGS = (("enable_sort", "off"), ("max_parallel_workers_per_gather", "0"))
+
+
+def _worker_session_settings(args, batching):
+    if batching and args.batch_grouping == "pages":
+        return PAGE_WORKER_SESSION_SETTINGS
+    return None
+
+
 def _select_publish_fn(args):
     if args.jetstream and args.jetstream_async:
         return "nats_publish_binary_stream_async"
@@ -1451,7 +1468,16 @@ def _unpack_worker_row(row, batching, verify):
     return ref, nbytes, batch_rows
 
 
-def run_parallel_worker(dsn, query, batching, verify, worker_id, jetstream_async=False):
+def _open_worker_connection(dsn, session_settings):
+    conn = psycopg.connect(dsn, autocommit=True)
+    with conn.cursor() as cur:
+        for name, value in session_settings or ():
+            cur.execute("SELECT set_config(%s, %s, false)", (name, value))
+    return conn
+
+
+def run_parallel_worker(dsn, query, batching, verify, worker_id, jetstream_async=False,
+                        session_settings=None):
     """Runs in its own thread with its own connection (opened here, not
     shared) - the real parallelism is N separate Postgres backend
     processes doing the encode+publish work concurrently; the Python
@@ -1478,7 +1504,7 @@ def run_parallel_worker(dsn, query, batching, verify, worker_id, jetstream_async
     # `query` is one query, or (--batch-grouping pages) a list of chunk queries
     # run in order on this connection - see page_chunk_bounds().
     queries = query if isinstance(query, list) else [query]
-    conn = psycopg.connect(dsn, autocommit=True)
+    conn = _open_worker_connection(dsn, session_settings)
     try:
         t0 = time.perf_counter()
         reference = [] if verify else None
@@ -1517,7 +1543,8 @@ def run_parallel_worker(dsn, query, batching, verify, worker_id, jetstream_async
         conn.close()
 
 
-def run_rate_limited_worker(dsn, chunk_queries, batching, worker_id, target_rows_per_sec):
+def run_rate_limited_worker(dsn, chunk_queries, batching, worker_id, target_rows_per_sec,
+                            session_settings=None):
     """--target-rate variant of run_parallel_worker(): walks `chunk_queries` (one worker's own
     row range, pre-split into smaller physical-page sub-ranges by run_one_format_parallel() -
     see split_page_range()) in order, sleeping between chunks to hold this worker's own SHARE
@@ -1528,7 +1555,7 @@ def run_rate_limited_worker(dsn, chunk_queries, batching, worker_id, target_rows
     unmodified sequence of those same aggregate calls, now scoped to sub-ranges instead of one
     whole-worker range. --verify is not supported here (see --target-rate's own --help text).
     """
-    conn = psycopg.connect(dsn, autocommit=True)
+    conn = _open_worker_connection(dsn, session_settings)
     try:
         wall_t0 = time.perf_counter()
         total_rows = 0
@@ -1669,7 +1696,8 @@ def run_one_format_parallel(conn, args, fmt, subject_columns, all_columns):
             t0 = time.perf_counter()
             with ThreadPoolExecutor(max_workers=args.workers) as ex:
                 futures = [
-                    ex.submit(run_rate_limited_worker, args.dsn, chunk_queries, batching, i, per_worker_target)
+                    ex.submit(run_rate_limited_worker, args.dsn, chunk_queries, batching, i, per_worker_target,
+                              session_settings=_worker_session_settings(args, batching))
                     for i, chunk_queries in enumerate(worker_chunk_lists)
                 ]
                 worker_results = [f.result() for f in futures]
@@ -1697,7 +1725,8 @@ def run_one_format_parallel(conn, args, fmt, subject_columns, all_columns):
             with ThreadPoolExecutor(max_workers=args.workers) as ex:
                 futures = [
                     ex.submit(run_parallel_worker, args.dsn, q, batching, args.verify, i,
-                              jetstream_async=args.jetstream_async)
+                              jetstream_async=args.jetstream_async,
+                              session_settings=_worker_session_settings(args, batching))
                     for i, q in enumerate(worker_queries)
                 ]
                 worker_results = [f.result() for f in futures]
