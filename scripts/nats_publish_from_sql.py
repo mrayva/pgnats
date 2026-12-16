@@ -1055,11 +1055,12 @@ def build_native_page_batched_publish_query(table_name, page_lo, page_hi, fmt, s
     window - and no sort of every row - is needed; it is one hash aggregate over
     the chunk's ctid range.
 
-    Rows reach rows_to_<fmt>_columnar() as `LATERAL (SELECT t.*) src` - an
-    anonymous record with the table's column names, the same kind of value the
-    exact path's subquery whole-row reference produces. Aggregating the table's
-    own named row type (array_agg(t)) gives the same document but measured about
-    2x slower to encode with pg_zerialize 1.12.
+    Rows reach rows_to_<fmt>_columnar() as `LATERAL (SELECT t.*) src`, an
+    anonymous record with the table's column names. Encoding is equally fast
+    for the table's own row type (array_agg(t)), but with that form the
+    planner sometimes picks a sort + GroupAggregate over the hash aggregate
+    (measured: 6.1 s vs 4.2 s for 10M rows at work_mem 4MB); the anonymous
+    record kept the hash plan in every case tried.
     """
     subject_cols = sql.SQL(", ").join(
         sql.SQL("src.{c} AS {c}").format(c=sql.Identifier(c)) for c in subject_columns
