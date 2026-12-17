@@ -141,34 +141,23 @@ impl OutgoingPublish {
         );
         Ok(())
     }
-
-    async fn send(self, conn: &Client) -> anyhow::Result<()> {
-        let payload = self.payload.into();
-        match (self.reply, self.headers) {
-            (Some(reply), Some(headers)) => {
-                conn.publish_with_reply_and_headers(self.subject, reply, headers, payload)
-                    .await?
-            }
-            (Some(reply), None) => {
-                conn.publish_with_reply(self.subject, reply, payload)
-                    .await?
-            }
-            (None, Some(headers)) => {
-                conn.publish_with_headers(self.subject, headers, payload)
-                    .await?
-            }
-            (None, None) => conn.publish(self.subject, payload).await?,
-        }
-        Ok(())
-    }
 }
 
-/// Sends `msgs` in order, stopping at the first failure (the rest are dropped:
-/// a failure here means the client's connection is closed).
+/// Sends `msgs` in order as one command to the client's connection task
+/// (`Client::publish_batch`, from the async-nats fork in Cargo.toml): one
+/// channel send and one wake-up of the connection task for the whole buffer.
+/// On a failure none is sent; a failure here means the connection is closed.
 async fn send_publishes(conn: &Client, msgs: Vec<OutgoingPublish>) -> anyhow::Result<()> {
-    for msg in msgs {
-        msg.send(conn).await?;
-    }
+    let batch = msgs
+        .into_iter()
+        .map(|msg| async_nats::message::OutboundMessage {
+            subject: msg.subject.into(),
+            reply: msg.reply.map(Into::into),
+            payload: msg.payload.into(),
+            headers: msg.headers,
+        })
+        .collect();
+    conn.publish_batch(batch).await?;
     Ok(())
 }
 

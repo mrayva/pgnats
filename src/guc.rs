@@ -35,10 +35,13 @@ pub static SUBSCRIPTION_QUEUE_SIZE_KB: GucSetting<i32> = GucSetting::<i32>::new(
 /// Above 1, a publish is checked (subject, reply, payload size, headers) and
 /// buffered; the buffer is sent when it is full, when the statement ends
 /// (also when it fails), before any other pgnats operation in the session,
-/// and at commit, abort and backend exit. Handing messages over in bursts
-/// saves the per-message wake-up of the client's I/O thread: measured with
-/// `nats_publish_binary`, 16 raised the publish rate by about 10% for one
-/// backend and for 24 (64: about 13% for 24 backends).
+/// and at commit, abort and backend exit. A full buffer goes to the client as
+/// one command (`Client::publish_batch`, async-nats fork), saving the
+/// per-message wake-up of its I/O thread: measured with `nats_publish_binary`,
+/// 16 raised the publish rate by about 31% for one backend and 27% for 24
+/// (64: 35% for 24). A batch takes one slot of the client's command queue
+/// (the server's `capacity` option), so up to capacity × batch size messages
+/// can be queued while NATS is slow.
 /// Messages wait for their statement to end, so a statement that publishes
 /// and then keeps running (a long procedure, a sleep) sends its last few
 /// messages late. Any user can set it for their own session.
@@ -76,8 +79,9 @@ pub(crate) fn init() {
         c"Number of nats_publish_* messages a backend collects before sending them together.",
         c"1 (the default) sends each message at once. Above 1, messages are checked and buffered, \
          and the buffer is sent when full, when the statement ends, before any other pgnats call, \
-         and at commit, abort and backend exit. Keep it below the foreign server's capacity option \
-         (default 128).",
+         and at commit, abort and backend exit. A batch is one command in the client's queue, so up to \
+         the foreign server's capacity option (default 128) times this many messages can be queued \
+         while NATS is slow.",
         &PUBLISH_BATCH_SIZE,
         1,
         10_000,

@@ -56,6 +56,13 @@ shadow-rs = { version = "1.0.0", default-features = false }
 # dev-dependencies
 warp = { optional = true, version = "0.4.3", default-features = false, features = ["server"] }
 
+# async-nats 0.50.0 plus Client::publish_batch, which sends a whole
+# pgnats.publish_batch_size buffer as one command to the connection task
+# (src/nats_client.rs, send_publishes). Branch async-nats-0.50.0-publish-batch
+# of https://github.com/mrayva/nats.rs. Drop this once a release has it.
+[patch.crates-io]
+async-nats = { git = "https://github.com/mrayva/nats.rs", rev = "c83d76dd5fbc840e670741d1a8761fc069b1c705" }
+
 [dev-dependencies]
 pgrx-tests = { git = "https://github.com/luxms/pgrx", tag = "v0.20.1.2", version = "0.20.1" }
 

@@ -101,11 +101,23 @@ session (so order is kept with `nats_publish_flush()`, requests, JetStream and
 KV calls), and at commit, abort and backend exit. Publishing stays
 non-transactional, as without batching: a rollback does not take messages back.
 
-Handing messages over in bursts saves a wake-up of the client's I/O thread per
-message. With `nats_publish_binary` from one backend, `16` raised the publish
-rate by about 10%; with 24 backends, by about 10% (`64`: about 13%). Use it for
-bulk publishing, and keep it below the foreign server's `capacity` option
-(default 128): a batch larger than the client's command buffer is slower.
+A full buffer goes to the NATS client as one command, so the client's I/O
+thread wakes up once per batch instead of once per message. Measured with one
+`nats_publish_binary` per row (messages per second, batching off → `16` → `64`):
+
+| Backends publishing | `1` (off) | `16` | `64` |
+|---|---|---|---|
+| 1 | 1.62M | 2.13M (+31%) | 2.13M (+31%) |
+| 24 | 8.06M | 10.20M (+27%) | 10.90M (+35%) |
+
+Values from 16 to 64 cover most of the gain; larger ones (`256`) add nothing.
+Use it for bulk publishing.
+
+The foreign server's `capacity` option (default 128) bounds the client's
+command queue in commands, and a batch is one command. While NATS is slow or
+unreachable, a backend can therefore queue up to `capacity` ×
+`publish_batch_size` messages (8192 at 128 × 64) before a publish blocks,
+instead of `capacity`.
 
 Trade-offs:
 

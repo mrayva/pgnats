@@ -11,10 +11,15 @@ additions (fork 1.1.1 to 1.1.5 below; those fork releases branched off upstream 
 * `pgnats.publish_batch_size` (default 1, off): a backend collects that many
   `nats_publish_*` messages and hands them to the NATS client together, sending
   the rest when the statement ends, before any other pgnats call, and at
-  commit, abort and exit. Each message is still checked when published. Saves a
-  wake-up of the client's I/O thread per message: with 16, about 10% more
-  messages per second for one backend and for 24. See
+  commit, abort and exit. Each message is still checked when published. A full
+  buffer goes to the client as one command, so its I/O thread wakes once per
+  batch: with 16, about 31% more messages per second for one backend and 27%
+  for 24 (64: 35%). See
   [publish batching](docs/src/configuration.md#publish-batching).
+* Depends on async-nats 0.50.0 from a fork
+  ([mrayva/nats.rs](https://github.com/mrayva/nats.rs/tree/async-nats-0.50.0-publish-batch),
+  `[patch.crates-io]` in `Cargo.toml`) that adds `Client::publish_batch`; the
+  rest of async-nats is unchanged.
 
 ### Fixed
 
