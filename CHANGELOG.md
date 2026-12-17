@@ -50,6 +50,15 @@ additions (fork 1.1.1 to 1.1.5 below; those fork releases branched off upstream 
 
 ### Fixed
 
+* After `DROP EXTENSION pgnats` and `CREATE EXTENSION pgnats` (with its
+  foreign server) within about a second, the subscriber worker kept calling
+  the callbacks subscribed to the old extension, which were no longer in the
+  new, empty subscriptions table, next to any subscribed afterwards: every
+  message ran through both. The worker checks for a dropped extension about
+  once a second and never saw it missing. It now remembers the extension's OID
+  and, when it changes, drops the subscriptions it holds and loads them again
+  from the table.
+
 * A subscription callback that raised an error after writing had its writes
   committed anyway, with "resource was not closed" and "transaction left
   non-empty SPI stack" warnings: the worker caught the error and then committed
