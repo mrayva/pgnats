@@ -1,9 +1,14 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    mem::ManuallyDrop,
+    rc::Rc,
 };
 
-use pgrx::{pg_guard, pg_sys, PgSqlErrorCode, PgTryBuilder, Spi};
+use pgrx::{
+    pg_guard, pg_sys, spi::OwnedPreparedStatement, PgBuiltInOids, PgOid, PgSqlErrorCode,
+    PgTryBuilder, Spi,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -112,20 +117,28 @@ pub fn delete_subject_callback(
     .execute()
 }
 
-// Verified callbacks: subscription text -> quoted `schema.function` that passed
-// `resolve_bytea_name`. Resolving runs two catalog queries; doing that for
-// every message made callbacks ~20x slower than before the security checks.
+// Verified callbacks: subscription text -> the saved plan of
+// `SELECT schema.function($1)` for the function that passed
+// `resolve_bytea_name`. Resolving runs two catalog queries, and parsing and
+// planning the call runs on every message otherwise: together they cost more
+// than a simple callback itself.
 //
 // Any change to pg_proc, pg_namespace, pg_authid or pg_database (owner,
 // superuser flag, rename, drop, a new function that could shadow the name)
 // bumps CATALOG_GENERATION through a syscache invalidation callback, and a
-// stale generation empties the cache. Each callback runs in its own
-// transaction, and starting a transaction applies pending invalidations, so a
-// committed change is seen before the next callback runs: the same guarantee
-// as re-checking every time.
+// stale generation empties the cache. Every call is preceded by
+// `AcceptInvalidationMessages` (transaction start, or `run_in_subtransaction`
+// in a batch), so a committed change is seen before the next callback runs:
+// the same guarantee as re-checking every time. A saved plan is also
+// revalidated by PostgreSQL's plan cache when something it depends on changes.
+//
+// The cache is never dropped: freeing plans from a thread-local destructor at
+// process exit would run SPI after PostgreSQL has started shutting down.
+type CallbackPlans = (u64, HashMap<String, Rc<OwnedPreparedStatement>>);
+
 thread_local! {
-    static RESOLVED_CALLBACKS: RefCell<(u64, HashMap<String, String>)> =
-        RefCell::new((0, HashMap::new()));
+    static RESOLVED_CALLBACKS: ManuallyDrop<RefCell<CallbackPlans>> =
+        ManuallyDrop::new(RefCell::new((0, HashMap::new())));
     static CATALOG_GENERATION: Cell<u64> = const { Cell::new(0) };
     static INVALIDATION_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
@@ -163,22 +176,28 @@ fn register_catalog_invalidation() {
     INVALIDATION_REGISTERED.set(true);
 }
 
-fn cached_callback_name(callback: &str) -> Option<String> {
+fn cached_callback_plan(callback: &str) -> Option<Rc<OwnedPreparedStatement>> {
     let generation = CATALOG_GENERATION.get();
-    RESOLVED_CALLBACKS.with_borrow_mut(|(cached_generation, names)| {
+    // The removed plans are freed after the borrow ends: SPI_freeplan does
+    // not call back into this cache, but keep it out of the borrow anyway.
+    let (plan, _stale) = RESOLVED_CALLBACKS.with(|cache| {
+        let (cached_generation, plans) = &mut *cache.borrow_mut();
+        let mut stale = HashMap::new();
         if *cached_generation != generation {
-            names.clear();
+            stale = std::mem::take(plans);
             *cached_generation = generation;
         }
-        names.get(callback).cloned()
-    })
+        (plans.get(callback).cloned(), stale)
+    });
+    plan
 }
 
-fn remember_callback_name(callback: &str, name: &str, generation: u64) {
-    RESOLVED_CALLBACKS.with_borrow_mut(|(cached_generation, names)| {
+fn remember_callback_plan(callback: &str, plan: Rc<OwnedPreparedStatement>, generation: u64) {
+    RESOLVED_CALLBACKS.with(|cache| {
+        let (cached_generation, plans) = &mut *cache.borrow_mut();
         // Only keep it if no invalidation arrived while it was being resolved.
         if *cached_generation == generation && CATALOG_GENERATION.get() == generation {
-            names.insert(callback.to_string(), name.to_string());
+            plans.insert(callback.to_string(), plan);
         }
     });
 }
@@ -186,8 +205,8 @@ fn remember_callback_name(callback: &str, name: &str, generation: u64) {
 pub fn call_function(callback: &str, data: &[u8]) -> Result<(), CallError> {
     PgTryBuilder::new(|| {
         Spi::connect_mut(|client| {
-            let name = match cached_callback_name(callback) {
-                Some(name) => name,
+            let plan = match cached_callback_plan(callback) {
+                Some(plan) => plan,
                 None => {
                     register_catalog_invalidation();
                     let generation = CATALOG_GENERATION.get();
@@ -204,13 +223,19 @@ pub fn call_function(callback: &str, data: &[u8]) -> Result<(), CallError> {
                     let name = crate::utils::resolve_bytea_name(oid)
                         .map_err(CallError::Other)?
                         .ok_or(CallError::NotFound)?;
-                    remember_callback_name(callback, &name, generation);
-                    name
+                    let sql = format!("SELECT {name}($1)");
+                    let plan = Rc::new(
+                        client
+                            .prepare_mut(sql.as_str(), &[PgOid::BuiltIn(PgBuiltInOids::BYTEAOID)])
+                            .map_err(|err| CallError::Other(err.into()))?
+                            .keep(),
+                    );
+                    remember_callback_plan(callback, plan.clone(), generation);
+                    plan
                 }
             };
-            let sql = format!("SELECT {name}($1)");
             let _ = client
-                .update(&sql, None, &[data.into()])
+                .update(&*plan, None, &[data.into()])
                 .map_err(|err| CallError::Other(err.into()))?;
             Ok(())
         })
@@ -231,4 +256,86 @@ pub fn call_function(callback: &str, data: &[u8]) -> Result<(), CallError> {
         _ => Err(CallError::Other(anyhow::anyhow!("{e:?}"))),
     })
     .execute()
+}
+
+/// Runs `body` in a transaction of its own: commits when it returns `Ok`, and
+/// aborts, undoing everything it wrote, when it returns `Err` or when the
+/// commit itself fails (a deferred constraint, for example).
+///
+/// `body` must catch its own PostgreSQL errors (as `call_function` does): an
+/// error caught inside a transaction leaves it unusable for anything but abort.
+pub fn run_in_transaction(body: impl FnOnce() -> Result<(), CallError>) -> Result<(), CallError> {
+    // SAFETY: called on the worker's main thread, outside any transaction.
+    unsafe {
+        pg_sys::SetCurrentStatementStartTimestamp();
+        pg_sys::StartTransactionCommand();
+        pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
+    }
+
+    if let Err(err) = body() {
+        // SAFETY: the error was caught and flushed; aborting cleans up what
+        // the failed call left behind (SPI stack, snapshots, locks).
+        unsafe { pg_sys::AbortCurrentTransaction() };
+        return Err(err);
+    }
+
+    let committed = PgTryBuilder::new(|| {
+        // SAFETY: the body succeeded, so the snapshot it was given is on top.
+        unsafe {
+            pg_sys::PopActiveSnapshot();
+            pg_sys::CommitTransactionCommand();
+        }
+        Ok(())
+    })
+    .catch_others(|e| match e {
+        pgrx::pg_sys::panic::CaughtError::PostgresError(err) => {
+            Err(CallError::Other(anyhow::anyhow!(
+                "commit failed: Code '{}': {}",
+                err.sql_error_code(),
+                err.message()
+            )))
+        }
+        _ => Err(CallError::Other(anyhow::anyhow!("commit failed: {e:?}"))),
+    })
+    .execute();
+
+    if committed.is_err() {
+        // SAFETY: as after a failed body; this is what PostgresMain does after
+        // an error raised during commit.
+        unsafe { pg_sys::AbortCurrentTransaction() };
+    }
+    committed
+}
+
+/// Runs `body` in a subtransaction of the current transaction: released when
+/// it returns `Ok`, rolled back (undoing only its own writes) when it returns
+/// `Err`. Used to run several callbacks in one transaction without letting a
+/// failed one undo, or be committed with, the others.
+///
+/// Pending invalidations are applied first, so a catalog change committed by
+/// another session is seen before the call, as it is at transaction start.
+pub fn run_in_subtransaction(
+    body: impl FnOnce() -> Result<(), CallError>,
+) -> Result<(), CallError> {
+    // SAFETY: called on the worker's main thread inside a transaction; the
+    // memory context and resource owner are restored as PL/pgSQL does around
+    // its exception blocks.
+    unsafe {
+        pg_sys::AcceptInvalidationMessages();
+        let cxt = pg_sys::CurrentMemoryContext;
+        let owner = pg_sys::CurrentResourceOwner;
+        pg_sys::BeginInternalSubTransaction(std::ptr::null());
+        pg_sys::MemoryContextSwitchTo(cxt);
+
+        let result = body();
+        if result.is_ok() {
+            pg_sys::ReleaseCurrentSubTransaction();
+        } else {
+            pg_sys::RollbackAndReleaseCurrentSubTransaction();
+        }
+
+        pg_sys::MemoryContextSwitchTo(cxt);
+        pg_sys::CurrentResourceOwner = owner;
+        result
+    }
 }

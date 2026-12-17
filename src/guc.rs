@@ -47,6 +47,30 @@ pub static SUBSCRIPTION_QUEUE_SIZE_KB: GucSetting<i32> = GucSetting::<i32>::new(
 /// messages late. Any user can set it for their own session.
 pub static PUBLISH_BATCH_SIZE: GucSetting<i32> = GucSetting::<i32>::new(1);
 
+/// How many queued messages the subscriber worker runs callbacks for in one
+/// transaction. 1 (the default) commits after every callback call.
+///
+/// Above 1, the worker takes up to this many messages that are already queued
+/// (it never waits for more) and runs their callbacks in one transaction, each
+/// call in its own subtransaction, so a failed callback still undoes only its
+/// own writes. One commit then covers the batch: one WAL flush instead of one
+/// per message, the main cost of an inserting callback on a real disk.
+///
+/// Trade-offs: a crash or a failed commit loses the whole uncommitted batch
+/// (delivery is at-most-once either way); writes become visible to other
+/// sessions per batch; and a transaction with more than 64 writing
+/// subtransactions overflows PostgreSQL's per-backend subtransaction cache,
+/// which makes snapshot checks in other sessions slower while it runs, so keep
+/// this times the number of callbacks per subject at or under 64. Read on
+/// worker start and on configuration reload.
+pub static SUBSCRIPTION_BATCH_SIZE: GucSetting<i32> = GucSetting::<i32>::new(1);
+
+/// [`SUBSCRIPTION_BATCH_SIZE`] as a count, at least 1. Must be called on a
+/// PostgreSQL thread.
+pub fn subscription_batch_size() -> usize {
+    SUBSCRIPTION_BATCH_SIZE.get().max(1) as usize
+}
+
 /// [`PUBLISH_BATCH_SIZE`] as a count, at least 1. Must be called on a
 /// PostgreSQL thread.
 pub fn publish_batch_size() -> usize {
@@ -86,6 +110,21 @@ pub(crate) fn init() {
         1,
         10_000,
         GucContext::Userset,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_int_guc(
+        c"pgnats.subscription_batch_size",
+        c"Number of queued messages the subscriber worker runs callbacks for in one transaction.",
+        c"1 (the default) commits after every callback call. Above 1, up to this many already-queued \
+         messages share one transaction and one commit, each callback call in its own subtransaction \
+         so a failure undoes only that call. A crash or failed commit loses the uncommitted batch. \
+         More than 64 writing calls per batch overflow the subtransaction cache and slow snapshot \
+         checks in other sessions.",
+        &SUBSCRIPTION_BATCH_SIZE,
+        1,
+        1_000,
+        GucContext::Sighup,
         GucFlags::default(),
     );
 

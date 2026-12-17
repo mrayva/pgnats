@@ -78,6 +78,50 @@ ALTER SYSTEM SET pgnats.subscription_queue_size = '1GB';
 SELECT pg_reload_conf();
 ```
 
+## Subscription callback batching
+
+By default the subscriber worker runs each callback call in a transaction of
+its own and commits it. A callback that writes therefore costs one commit, and
+one WAL flush, per message. The worker can instead run the callbacks of several
+queued messages in one transaction:
+
+| GUC | Default | Meaning |
+|---|---|---|
+| `pgnats.subscription_batch_size` | `1` | Queued messages whose callbacks share one transaction; `1` turns batching off |
+
+```sql
+ALTER SYSTEM SET pgnats.subscription_batch_size = 32;
+SELECT pg_reload_conf();
+```
+
+The worker only takes messages that are already queued and never waits for a
+batch to fill, so batching adds no latency. Each callback call still runs in its
+own subtransaction: a callback that fails undoes only its own writes, logs a
+warning as before, and the other calls in the batch commit. The setting is read
+when the worker starts and on configuration reload.
+
+Measured with 300,000 messages of 40 bytes (one subscriber worker; this disk
+flushes WAL in about 1 µs, so a real disk gains more from batching):
+
+| Callback | `1` | `16` | `64` |
+|---|---|---|---|
+| `INSERT` the payload into a table | 4.7 µs/msg (212k/s) | 2.7–3.2 µs/msg (≈340k/s) | 2.7 µs/msg (374k/s) |
+| No writes (`SELECT nextval(...)`) | 2.5 µs/msg (407k/s) | 2.0 µs/msg (497k/s) | 2.0 µs/msg (501k/s) |
+
+Before this release (each call parsed and planned anew), the same callbacks
+took 8.5 and 5.9 µs per message.
+
+Trade-offs:
+
+* A crash, or a commit that fails (a deferred constraint, say), loses every
+  callback write of the uncommitted batch; the worker logs how many messages
+  the rolled-back batch held. Delivery is at-most-once either way.
+* Other sessions see a batch's writes together, at its commit.
+* Every writing subtransaction takes a transaction ID. Past 64 of them in one
+  transaction, PostgreSQL's per-backend subtransaction cache overflows, and
+  snapshot checks in other sessions get slower while the batch runs. Keep
+  `subscription_batch_size` × callbacks per subject at 64 or less.
+
 ## Publish batching
 
 By default every `nats_publish_*` call hands its message to the NATS client at

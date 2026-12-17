@@ -16,6 +16,20 @@ additions (fork 1.1.1 to 1.1.5 below; those fork releases branched off upstream 
   batch: with 16, about 31% more messages per second for one backend and 27%
   for 24 (64: 35%). See
   [publish batching](docs/src/configuration.md#publish-batching).
+* `pgnats.subscription_batch_size` (default 1, off): the subscriber worker runs
+  the callbacks of up to that many queued messages in one transaction, each call
+  in its own subtransaction, so a failed callback still undoes only its own
+  writes. One commit, and one WAL flush, per batch instead of per message: an
+  inserting callback went from 4.7 to 2.7 µs per message at 16-64 on a disk
+  whose flush takes 1 µs, more on real disks. See
+  [subscription callback batching](docs/src/configuration.md#subscription-callback-batching).
+* The subscriber worker now reloads its configuration on SIGHUP
+  (`pg_reload_conf()`).
+* Subscription callbacks reuse a saved plan of `SELECT callback($1)` instead of
+  parsing and planning it for every message; it is rebuilt when the function or
+  its owner changes, as the callback name cache already was. An inserting
+  callback went from 8.5 to 4.7 µs per message, one that writes nothing from
+  5.9 to 2.5.
 * Depends on async-nats 0.50.0 from a fork
   ([mrayva/nats.rs](https://github.com/mrayva/nats.rs/tree/async-nats-0.50.0-publish-batch),
   `[patch.crates-io]` in `Cargo.toml`) that adds `Client::publish_batch`; the
@@ -27,6 +41,12 @@ additions (fork 1.1.1 to 1.1.5 below; those fork releases branched off upstream 
   batch size 64, no measurable change at 16 or with batching off.
 
 ### Fixed
+
+* A subscription callback that raised an error after writing had its writes
+  committed anyway, with "resource was not closed" and "transaction left
+  non-empty SPI stack" warnings: the worker caught the error and then committed
+  the transaction. A failed callback is now rolled back, and a commit that fails
+  is rolled back and logged instead of ending the worker.
 
 * `pgnats.so` could fail to load with "cannot allocate memory in static TLS
   block". mimalloc's default initial-exec thread-locals made the whole

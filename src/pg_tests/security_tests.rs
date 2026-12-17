@@ -91,6 +91,75 @@ mod tests {
     }
 
     #[pg_test]
+    fn test_callback_failure_undoes_only_its_own_writes() {
+        use crate::bgw::subscriber::pg_api::{call_function, run_in_subtransaction};
+
+        Spi::run(
+            r#"
+            CREATE TABLE public.pgnats_batch_result(value text);
+            CREATE FUNCTION public.pgnats_batch_callback(b bytea) RETURNS void
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO public.pgnats_batch_result VALUES (convert_from(b, 'UTF8'));
+                    IF convert_from(b, 'UTF8') LIKE 'bad%' THEN
+                        RAISE EXCEPTION 'callback failed';
+                    END IF;
+                END $$;
+        "#,
+        )
+        .unwrap();
+
+        // As in a batch: several calls in one transaction, each in its own
+        // subtransaction. The failed call's insert is undone, the others stay.
+        for payload in ["ok1", "bad1", "ok2", "bad2", "ok3"] {
+            let result = run_in_subtransaction(|| {
+                call_function("public.pgnats_batch_callback", payload.as_bytes())
+            });
+            assert_eq!(result.is_ok(), payload.starts_with("ok"), "{payload}");
+        }
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT string_agg(value, ',' ORDER BY value) FROM public.pgnats_batch_result"
+            )
+            .unwrap(),
+            Some("ok1,ok2,ok3".into())
+        );
+
+        // The saved plan follows a replaced function body.
+        Spi::run(
+            r#"
+            CREATE OR REPLACE FUNCTION public.pgnats_batch_callback(b bytea) RETURNS void
+                LANGUAGE sql AS $$ INSERT INTO public.pgnats_batch_result VALUES ('replaced') $$;
+        "#,
+        )
+        .unwrap();
+        run_in_subtransaction(|| call_function("public.pgnats_batch_callback", b"x")).unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM public.pgnats_batch_result WHERE value = 'replaced'"
+            )
+            .unwrap(),
+            Some(1)
+        );
+
+        // A dropped function is reported as not found, so it is unregistered.
+        Spi::run("DROP FUNCTION public.pgnats_batch_callback(bytea)").unwrap();
+        assert!(matches!(
+            run_in_subtransaction(|| call_function("public.pgnats_batch_callback", b"x")),
+            Err(crate::bgw::subscriber::pg_api::CallError::NotFound)
+        ));
+    }
+
+    #[pg_test]
+    fn test_subscription_batch_size_guc() {
+        assert_eq!(
+            Spi::get_one::<String>("SHOW pgnats.subscription_batch_size").unwrap(),
+            Some("1".into())
+        );
+        assert_eq!(crate::guc::subscription_batch_size(), 1);
+    }
+
+    #[pg_test]
     fn test_callback_identity_and_owner_rechecked() {
         use crate::{bgw::subscriber::pg_api::call_function, utils::resolve_bytea_name};
 

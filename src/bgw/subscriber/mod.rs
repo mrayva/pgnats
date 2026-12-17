@@ -31,7 +31,10 @@ use crate::{
             },
             context::SubscriberContext,
             message::{InternalWorkerMessage, SubscriberMessage},
-            pg_api::{call_function, delete_subject_callback, insert_subject_callback},
+            pg_api::{
+                call_function, delete_subject_callback, insert_subject_callback,
+                run_in_subtransaction, run_in_transaction,
+            },
         },
         LAUNCHER_MESSAGE_BUS, SUBSCRIPTIONS_TABLE_NAME,
     },
@@ -228,6 +231,11 @@ fn background_worker_subscriber_main_internal<const N: usize>(
         // drain wakes the next wait.
         receivers.wake.reset();
 
+        if BackgroundWorker::sighup_received() {
+            // SAFETY: on the worker's main thread, outside any transaction.
+            unsafe { sys::ProcessConfigFile(sys::GucContext::PGC_SIGHUP) };
+        }
+
         let status = check_extension_status(fdw_extension_name);
 
         match status {
@@ -291,9 +299,32 @@ fn background_worker_subscriber_main_internal<const N: usize>(
             //    control.
             let batch_start = Instant::now();
             let mut processed = 0usize;
+            let transaction_batch = crate::guc::subscription_batch_size();
             while processed < CALLBACK_BATCH_SIZE
                 && batch_start.elapsed().as_millis() < CALLBACK_BATCH_TIME_SLICE_MS as u128
             {
+                if transaction_batch > 1 {
+                    // Only what is already queued: never wait for a batch to fill.
+                    let mut batch = Vec::with_capacity(transaction_batch);
+                    while batch.len() < transaction_batch {
+                        match receivers.callback.try_recv() {
+                            Ok(message) => batch.push(message),
+                            Err(_) => break,
+                        }
+                    }
+                    if batch.is_empty() {
+                        break;
+                    }
+                    processed += batch.len();
+
+                    if ctx.is_replica() {
+                        continue;
+                    }
+
+                    run_callback_batch(&mut ctx, batch, sub_table_name, db_name);
+                    continue;
+                }
+
                 match receivers.callback.try_recv() {
                     Ok(message) => {
                         processed += 1;
@@ -342,6 +373,52 @@ fn background_worker_subscriber_main_internal<const N: usize>(
     log!(context = db_name, "END");
 
     Ok(())
+}
+
+/// Runs the callbacks of several messages in one transaction
+/// (`pgnats.subscription_batch_size` > 1), each call in its own
+/// subtransaction: a failed callback undoes only its own writes, as it would
+/// in a transaction of its own. Saves a commit, and its WAL flush, per message.
+/// If the commit itself fails, the whole batch is rolled back and logged.
+fn run_callback_batch(
+    ctx: &mut SubscriberContext,
+    batch: Vec<InternalWorkerMessage>,
+    sub_table_name: &str,
+    db_name: &str,
+) {
+    let count = batch.len();
+    let mut other = Vec::new();
+
+    let result = run_in_transaction(|| {
+        for message in batch {
+            match message {
+                InternalWorkerMessage::CallbackCall { subject, data } => {
+                    debug!(
+                        context = db_name,
+                        "Dispatching callbacks for subject '{}'", subject
+                    );
+                    ctx.handle_callback(&subject, data, db_name, |callback, data| {
+                        run_in_subtransaction(|| call_function(callback, data))
+                    });
+                }
+                // The callback lane carries only callbacks; handle anything
+                // else after the transaction, as the unbatched path would.
+                message => other.push(message),
+            }
+        }
+        Ok(())
+    });
+
+    if let Err(err) = result {
+        warn!(
+            context = db_name,
+            "A batch of {} callback message(s) was rolled back: {:?}", count, err
+        );
+    }
+
+    for message in other {
+        handle_internal_message(ctx, message, sub_table_name, db_name);
+    }
 }
 
 fn handle_message_from_shared_queue(
@@ -485,8 +562,10 @@ fn handle_internal_message(
                 "Dispatching callbacks for subject '{}'", subject
             );
 
+            // One transaction per call: a failed callback is rolled back on its
+            // own, and the others still commit.
             ctx.handle_callback(&subject, data, db_name, |callback, data| {
-                BackgroundWorker::transaction(|| call_function(callback, data))
+                run_in_transaction(|| call_function(callback, data))
             });
         }
         InternalWorkerMessage::UnsubscribeSubject { subject, reason } => {
