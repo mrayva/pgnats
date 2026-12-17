@@ -46,11 +46,34 @@ impl FromBytes for String {
 
 pub trait ToBytes: Sized {
     fn to_bytes(self) -> anyhow::Result<Vec<u8>>;
+
+    /// Appends the bytes to `buf`, without an intermediate allocation where
+    /// the type allows (the batched publish path writes into a shared buffer).
+    fn append_to(self, buf: &mut bytes::BytesMut) -> anyhow::Result<()> {
+        buf.extend_from_slice(&self.to_bytes()?);
+        Ok(())
+    }
 }
 
 impl ToBytes for Vec<u8> {
     fn to_bytes(self) -> anyhow::Result<Vec<u8>> {
         Ok(self)
+    }
+
+    fn append_to(self, buf: &mut bytes::BytesMut) -> anyhow::Result<()> {
+        buf.extend_from_slice(&self);
+        Ok(())
+    }
+}
+
+impl ToBytes for &[u8] {
+    fn to_bytes(self) -> anyhow::Result<Vec<u8>> {
+        Ok(self.to_vec())
+    }
+
+    fn append_to(self, buf: &mut bytes::BytesMut) -> anyhow::Result<()> {
+        buf.extend_from_slice(self);
+        Ok(())
     }
 }
 
@@ -58,11 +81,22 @@ impl ToBytes for serde_json::Value {
     fn to_bytes(self) -> anyhow::Result<Vec<u8>> {
         Ok(serde_json::to_vec(&self)?)
     }
+
+    fn append_to(self, buf: &mut bytes::BytesMut) -> anyhow::Result<()> {
+        use bytes::BufMut;
+        serde_json::to_writer(buf.writer(), &self)?;
+        Ok(())
+    }
 }
 
 impl ToBytes for String {
     fn to_bytes(self) -> anyhow::Result<Vec<u8>> {
         Ok(self.into_bytes())
+    }
+
+    fn append_to(self, buf: &mut bytes::BytesMut) -> anyhow::Result<()> {
+        buf.extend_from_slice(self.as_bytes());
+        Ok(())
     }
 }
 
@@ -70,17 +104,30 @@ impl ToBytes for &str {
     fn to_bytes(self) -> anyhow::Result<Vec<u8>> {
         Ok(self.as_bytes().to_vec())
     }
+
+    fn append_to(self, buf: &mut bytes::BytesMut) -> anyhow::Result<()> {
+        buf.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
 }
 
 impl ToBytes for pgrx::Json {
     fn to_bytes(self) -> anyhow::Result<Vec<u8>> {
         self.0.to_bytes()
     }
+
+    fn append_to(self, buf: &mut bytes::BytesMut) -> anyhow::Result<()> {
+        self.0.append_to(buf)
+    }
 }
 
 impl ToBytes for pgrx::JsonB {
     fn to_bytes(self) -> anyhow::Result<Vec<u8>> {
         self.0.to_bytes()
+    }
+
+    fn append_to(self, buf: &mut bytes::BytesMut) -> anyhow::Result<()> {
+        self.0.append_to(buf)
     }
 }
 

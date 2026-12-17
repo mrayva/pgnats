@@ -13,7 +13,7 @@ impl_nats_publish! {
     ///
     /// # Arguments
     /// * `subject` - NATS subject to publish to
-    /// * `payload` - Binary data to publish as `Vec<u8>`
+    /// * `payload` - Binary data to publish (`bytea`, borrowed)
     /// * `reply_to` *(optional)* – Subject to which any reply should be sent
     /// * `headers` *(optional)* – Key-value headers to include in the message, as `jsonb`
     ///
@@ -32,7 +32,7 @@ impl_nats_publish! {
     /// # JetStream Version
     /// The stream version [`nats_publish_binary_stream`] provides JetStream
     /// persistence and delivery guarantees.
-    binary, Vec<u8>
+    binary, &[u8]
 }
 
 impl_nats_publish! {
@@ -40,7 +40,7 @@ impl_nats_publish! {
     ///
     /// # Arguments
     /// * `subject` - NATS subject to publish to
-    /// * `payload` - Text message to publish as `String`
+    /// * `payload` - Text message to publish (`text`, borrowed)
     /// * `reply_to` *(optional)* – Subject to which any reply should be sent
     /// * `headers` *(optional)* – Key-value headers to include in the message, as `jsonb`
     ///
@@ -57,7 +57,7 @@ impl_nats_publish! {
     /// # JetStream Version
     /// The stream version [`nats_publish_text_stream`] provides JetStream
     /// persistence and delivery guarantees.
-    text, String
+    text, &str
 }
 
 impl_nats_publish! {

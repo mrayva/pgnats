@@ -188,7 +188,7 @@ pub(super) mod tests {
         );
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        api::nats_publish_text(subject, content1.to_string(), None, None).unwrap();
+        api::nats_publish_text(subject, content1, None, None).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let mut hasher = DefaultHasher::new();
@@ -202,7 +202,7 @@ pub(super) mod tests {
         );
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        api::nats_publish_text(subject, content2.to_string(), None, None).unwrap();
+        api::nats_publish_text(subject, content2, None, None).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let mut hasher = DefaultHasher::new();
@@ -232,7 +232,7 @@ pub(super) mod tests {
         let _ = worker.wait_for_startup().unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        api::nats_publish_text(subject, content.to_string(), None, None).unwrap();
+        api::nats_publish_text(subject, content, None, None).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let mut hasher = DefaultHasher::new();
@@ -278,7 +278,7 @@ pub(super) mod tests {
         .unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        api::nats_publish_text(subject, content1.to_string(), None, None).unwrap();
+        api::nats_publish_text(subject, content1, None, None).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let mut hasher = DefaultHasher::new();
@@ -292,7 +292,7 @@ pub(super) mod tests {
 
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        api::nats_publish_text(subject, content2.to_string(), None, None).unwrap();
+        api::nats_publish_text(subject, content2, None, None).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let mut hasher = DefaultHasher::new();
@@ -412,7 +412,7 @@ pub(super) mod tests {
         );
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        api::nats_publish_text(subject, content1.to_string(), None, None).unwrap();
+        api::nats_publish_text(subject, content1, None, None).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let mut hasher = DefaultHasher::new();
@@ -422,7 +422,7 @@ pub(super) mod tests {
         __internal_change_state(false, &LAUNCHER_MESSAGE_BUS5);
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        api::nats_publish_text(subject, content2.to_string(), None, None).unwrap();
+        api::nats_publish_text(subject, content2, None, None).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let mut hasher = DefaultHasher::new();
@@ -461,7 +461,7 @@ pub(super) mod tests {
         );
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        api::nats_publish_text(subject, content1.to_string(), None, None).unwrap();
+        api::nats_publish_text(subject, content1, None, None).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let mut hasher = DefaultHasher::new();
@@ -471,7 +471,7 @@ pub(super) mod tests {
         __internal_change_state(false, &LAUNCHER_MESSAGE_BUS6);
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        api::nats_publish_text(subject, content2.to_string(), None, None).unwrap();
+        api::nats_publish_text(subject, content2, None, None).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let mut hasher = DefaultHasher::new();
@@ -481,7 +481,7 @@ pub(super) mod tests {
         __internal_change_state(true, &LAUNCHER_MESSAGE_BUS6);
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        api::nats_publish_text(subject, content2.to_string(), None, None).unwrap();
+        api::nats_publish_text(subject, content2, None, None).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let mut hasher = DefaultHasher::new();

@@ -34,8 +34,9 @@ launcher-fix = []
 [dependencies]
 anyhow = { version = "1.0", default-features = false }
 async-nats = { version = "0.50.0" }
+bytes = "1.11"
 futures = "0.3.31"
-mimalloc = "0.1"
+mimalloc = { version = "0.1", features = ["local_dynamic_tls"] }
 pastey = "0.2.1"
 pgrx = { git = "https://github.com/luxms/pgrx", tag = "v0.20.1.2", version = "0.20.1", features = [
     "unsafe-postgres",

@@ -20,8 +20,21 @@ additions (fork 1.1.1 to 1.1.5 below; those fork releases branched off upstream 
   ([mrayva/nats.rs](https://github.com/mrayva/nats.rs/tree/async-nats-0.50.0-publish-batch),
   `[patch.crates-io]` in `Cargo.toml`) that adds `Client::publish_batch`; the
   rest of async-nats is unchanged.
+* Batched publishes copy their subjects and payloads into one shared 64 KiB
+  buffer instead of allocating two buffers per message, and
+  `nats_publish_binary`/`nats_publish_text` read their arguments in place
+  instead of copying them first: about 3-4% more messages per second at
+  batch size 64, no measurable change at 16 or with batching off.
 
 ### Fixed
+
+* `pgnats.so` could fail to load with "cannot allocate memory in static TLS
+  block". mimalloc's default initial-exec thread-locals made the whole
+  library need glibc's small static TLS reserve for dlopen()ed libraries,
+  which it filled with a few bytes to spare next to the PostgreSQL 18
+  packages' own libraries; 32 more bytes of thread-locals made it fail.
+  mimalloc is now built with `local_dynamic_tls`, so pgnats.so no longer
+  needs static TLS (and the test harness no longer sets `GLIBC_TUNABLES`).
 
 * Messages published just before a session ends are no longer lost. The exit
   callback that flushes and closes a backend's NATS connection was registered in

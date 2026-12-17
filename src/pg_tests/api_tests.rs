@@ -15,11 +15,11 @@ mod tests {
         let subject = "test.test_nats_publish";
         let message = "Hello, World! 🦀".to_string();
 
-        let res = api::nats_publish_text(subject, message, None, None);
+        let res = api::nats_publish_text(subject, &message, None, None);
         assert!(res.is_ok(), "nats_publish occurs error: {:?}", res);
 
         let message = "Hello, World! 🦀".to_string().into_bytes();
-        let res = api::nats_publish_binary(subject, message, None, None);
+        let res = api::nats_publish_binary(subject, &message, None, None);
         assert!(res.is_ok(), "nats_publish occurs error: {:?}", res);
 
         let message = pgrx::Json(serde_json::json!({"key": "value"}));
@@ -35,9 +35,9 @@ mod tests {
     fn test_pgnats_publish_flush() {
         let subject = "test.test_nats_publish_flush";
 
-        let res = api::nats_publish_binary(subject, b"one".to_vec(), None, None);
+        let res = api::nats_publish_binary(subject, b"one", None, None);
         assert!(res.is_ok(), "nats_publish_binary occurs error: {:?}", res);
-        let res = api::nats_publish_binary(subject, b"two".to_vec(), None, None);
+        let res = api::nats_publish_binary(subject, b"two", None, None);
         assert!(res.is_ok(), "nats_publish_binary occurs error: {:?}", res);
 
         let res = api::nats_publish_flush();
@@ -59,11 +59,11 @@ mod tests {
         let subject = "test.test_nats_publish_stream";
         let message = "Hello, World! 🦀".to_string();
 
-        let res = api::nats_publish_text_stream(subject, message, None);
+        let res = api::nats_publish_text_stream(subject, &message, None);
         assert!(res.is_ok(), "nats_publish_stream occurs error: {:?}", res);
 
         let message = "Hello, World! 🦀".to_string().into_bytes();
-        let res = api::nats_publish_binary_stream(subject, message, None);
+        let res = api::nats_publish_binary_stream(subject, &message, None);
         assert!(res.is_ok(), "nats_publish occurs error: {:?}", res);
 
         let message = pgrx::Json(serde_json::json!({"key": "value"}));
@@ -127,7 +127,7 @@ mod tests {
         expected_headers.append("x-id", "123");
         expected_headers.append("x-type", "unit-test");
 
-        let res = api::nats_publish_binary(&subject, first_payload.clone(), Some(&reply_to), None);
+        let res = api::nats_publish_binary(&subject, &first_payload, Some(&reply_to), None);
         assert!(res.is_ok(), "publish with reply failed: {:?}", res);
 
         let headers = json!({
@@ -136,7 +136,7 @@ mod tests {
         });
         let res = api::nats_publish_binary(
             &subject,
-            second_payload.clone(),
+            &second_payload,
             None,
             Some(JsonB(headers.clone())),
         );
@@ -144,7 +144,7 @@ mod tests {
 
         let res = api::nats_publish_binary(
             &subject,
-            third_payload.clone(),
+            &third_payload,
             Some(&reply_to),
             Some(JsonB(headers)),
         );
@@ -175,7 +175,7 @@ mod tests {
 
         let res = api::nats_publish_binary(
             "test.test_nats_publish_invalid_headers",
-            b"payload".to_vec(),
+            b"payload",
             None,
             Some(JsonB(serde_json::json!({
                 "x-id": [123]
@@ -485,9 +485,17 @@ mod tests {
                 Err(_) => break,
             }
         }
-        assert_eq!(got.len(), n, "received {} of {n} messages: {got:?}", got.len());
+        assert_eq!(
+            got.len(),
+            n,
+            "received {} of {n} messages: {got:?}",
+            got.len()
+        );
         let extra = rx.recv_timeout(quiet);
-        assert!(extra.is_err(), "received more than {n} messages: {got:?} then {extra:?}");
+        assert!(
+            extra.is_err(),
+            "received more than {n} messages: {got:?} then {extra:?}"
+        );
         got
     }
 
@@ -510,7 +518,7 @@ mod tests {
 
         pgrx::Spi::run("SET pgnats.publish_batch_size = 4").unwrap();
         for m in texts(0..10) {
-            api::nats_publish_text(&subject, m, None, None).unwrap();
+            api::nats_publish_text(&subject, &m, None, None).unwrap();
         }
 
         // Two full batches go out; the last two messages wait in the buffer.
@@ -528,14 +536,81 @@ mod tests {
 
         pgrx::Spi::run("SET pgnats.publish_batch_size = 100").unwrap();
         for m in texts(0..3) {
-            api::nats_publish_text(&subject, m, None, None).unwrap();
+            api::nats_publish_text(&subject, &m, None, None).unwrap();
         }
         // Back to unbuffered: this publish sends the three buffered ones first.
         pgrx::Spi::run("SET pgnats.publish_batch_size = 1").unwrap();
-        api::nats_publish_text(&subject, "m3".to_string(), None, None).unwrap();
+        api::nats_publish_text(&subject, "m3", None, None).unwrap();
 
         let quiet = std::time::Duration::from_millis(300);
         assert_eq!(receive_exactly(&rx, 4, quiet), texts(0..4));
+    }
+
+    #[pg_test]
+    fn test_pgnats_publish_batch_size_payloads_intact_across_buffer_chunks() {
+        use futures::StreamExt;
+
+        // Payloads from empty to larger than the 64 KiB shared buffer chunk,
+        // enough of them to fill several chunks: each must arrive intact, in
+        // order, under its own subject.
+        let subject = unique_subject("publish_batch_size_chunks");
+        let sizes: Vec<usize> = (0..300)
+            .map(|i| match i % 7 {
+                0 => 0,
+                1 => 100 * 1024,
+                2 => 64 * 1024,
+                _ => (i * 37) % 3000,
+            })
+            .collect();
+        let payload = |i: usize, len: usize| -> Vec<u8> {
+            (0..len).map(|j| ((i * 31 + j) % 251) as u8).collect()
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let wildcard = format!("{subject}.*");
+        let count = sizes.len();
+        let handle = rt.spawn(async move {
+            let client = async_nats::connect(format!("{NATS_HOST}:{NATS_PORT}"))
+                .await
+                .expect("failed to connect to NATS server");
+            let mut sub = client
+                .subscribe(wildcard)
+                .await
+                .expect("failed to subscribe");
+            client.flush().await.expect("failed to flush subscription");
+            ready_tx.send(()).unwrap();
+            let mut got = Vec::new();
+            while got.len() < count {
+                let msg = tokio::time::timeout(std::time::Duration::from_secs(10), sub.next())
+                    .await
+                    .expect("timed out waiting for messages")
+                    .expect("subscription ended");
+                got.push((msg.subject.to_string(), msg.payload.to_vec()));
+            }
+            got
+        });
+        ready_rx.recv().unwrap();
+
+        pgrx::Spi::run("SET pgnats.publish_batch_size = 8").unwrap();
+        for (i, &len) in sizes.iter().enumerate() {
+            api::nats_publish_binary(&format!("{subject}.{i}"), &payload(i, len), None, None)
+                .unwrap();
+        }
+        api::nats_publish_flush().unwrap();
+
+        let got = rt.block_on(handle).unwrap();
+        for (i, (got_subject, got_payload)) in got.iter().enumerate() {
+            assert_eq!(got_subject, &format!("{subject}.{i}"));
+            assert!(
+                got_payload == &payload(i, sizes[i]),
+                "payload {i} ({} bytes) differs",
+                sizes[i]
+            );
+        }
     }
 
     #[pg_test]
@@ -545,21 +620,21 @@ mod tests {
 
         pgrx::Spi::run("SET pgnats.publish_batch_size = 100").unwrap();
 
-        let res = api::nats_publish_text("bad subject", "x".to_string(), None, None);
+        let res = api::nats_publish_text("bad subject", "x", None, None);
         assert!(res.is_err(), "subject with a space was buffered: {res:?}");
-        let res = api::nats_publish_text(&subject, "x".to_string(), Some("bad reply"), None);
+        let res = api::nats_publish_text(&subject, "x", Some("bad reply"), None);
         assert!(res.is_err(), "reply with a space was buffered: {res:?}");
-        let res = api::nats_publish_binary(&subject, vec![0u8; 64 * 1024 * 1024], None, None);
+        let res = api::nats_publish_binary(&subject, &vec![0u8; 64 * 1024 * 1024], None, None);
         assert!(
             res.is_err(),
             "payload over max_payload was buffered: {res:?}"
         );
         let headers = pgrx::JsonB(serde_json::json!({ "x-id": 1 }));
-        let res = api::nats_publish_text(&subject, "x".to_string(), None, Some(headers));
+        let res = api::nats_publish_text(&subject, "x", None, Some(headers));
         assert!(res.is_err(), "non-string header was buffered: {res:?}");
 
         // The rejected rows left nothing behind; a good one still goes through.
-        api::nats_publish_text(&subject, "ok".to_string(), None, None).unwrap();
+        api::nats_publish_text(&subject, "ok", None, None).unwrap();
         api::nats_publish_flush().unwrap();
         let quiet = std::time::Duration::from_millis(300);
         assert_eq!(receive_exactly(&rx, 1, quiet), vec!["ok".to_string()]);

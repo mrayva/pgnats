@@ -75,26 +75,49 @@ async fn drain_stream_acks(
 /// [`NatsClient::invalidate_connection`].
 const FLUSH_ON_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Size of each shared buffer the batched publish path copies subjects and
+/// payloads into ([`NatsClient::publish_arena`]).
+const PUBLISH_ARENA_CHUNK: usize = 64 * 1024;
+
 /// A core NATS publish: the message as `nats_publish_*` received it, ready to
 /// hand to the client. Held in [`NatsClient::buffered_publishes`] when
 /// `pgnats.publish_batch_size` is above 1.
 pub(crate) struct OutgoingPublish {
-    subject: String,
-    payload: Vec<u8>,
+    subject: async_nats::Subject,
+    payload: bytes::Bytes,
     reply: Option<String>,
     headers: Option<async_nats::HeaderMap>,
 }
 
 impl OutgoingPublish {
-    fn new(
-        subject: impl ToString,
+    /// Copies `subject` and `message` into `arena` and takes them out as
+    /// slices of it: messages share the arena's allocation (one per
+    /// [`PUBLISH_ARENA_CHUNK`]) instead of allocating two buffers each, which
+    /// the client's I/O thread would then free one by one.
+    fn new_in(
+        arena: &mut bytes::BytesMut,
+        subject: &str,
         message: impl ToBytes,
         reply: Option<impl ToString>,
         headers: Option<serde_json::Value>,
     ) -> anyhow::Result<Self> {
+        // Reuses the arena's allocation once every slice of it is dropped,
+        // otherwise allocates a new chunk.
+        if arena.capacity() < subject.len() + 256 {
+            arena.reserve(PUBLISH_ARENA_CHUNK.max(subject.len() + 256));
+        }
+        arena.extend_from_slice(subject.as_bytes());
+        if let Err(e) = message.append_to(arena) {
+            arena.clear();
+            return Err(e);
+        }
+        let mut payload = arena.split().freeze();
+        let subject_bytes = payload.split_to(subject.len());
+        // SAFETY: `subject_bytes` is a copy of `subject`, a `&str`, so valid UTF-8.
+        let subject = unsafe { async_nats::Subject::from_bytes_unchecked(subject_bytes) };
         Ok(Self {
-            subject: subject.to_string(),
-            payload: message.to_bytes()?,
+            subject,
+            payload,
             reply: reply.map(|r| r.to_string()),
             headers: headers.map(extract_headers).transpose()?,
         })
@@ -111,9 +134,9 @@ impl OutgoingPublish {
             !s.is_empty() && !s.bytes().any(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         }
         anyhow::ensure!(
-            valid_subject(&self.subject),
+            valid_subject(self.subject.as_str()),
             "invalid subject: {:?}",
-            self.subject
+            self.subject.as_str()
         );
         if let Some(reply) = &self.reply {
             anyhow::ensure!(valid_subject(reply), "invalid reply subject: {reply:?}");
@@ -151,9 +174,9 @@ async fn send_publishes(conn: &Client, msgs: Vec<OutgoingPublish>) -> anyhow::Re
     let batch = msgs
         .into_iter()
         .map(|msg| async_nats::message::OutboundMessage {
-            subject: msg.subject.into(),
+            subject: msg.subject,
             reply: msg.reply.map(Into::into),
-            payload: msg.payload.into(),
+            payload: msg.payload,
             headers: msg.headers,
         })
         .collect();
@@ -201,6 +224,9 @@ pub struct NatsClient {
     // Publishes held back by pgnats.publish_batch_size, oldest first. Sent by
     // send_buffered() before any other operation, so they keep their order.
     buffered_publishes: Vec<OutgoingPublish>,
+    // The shared buffer buffered publishes are copied into (see
+    // `OutgoingPublish::new_in`); empty between messages.
+    publish_arena: bytes::BytesMut,
     // A send of buffered publishes started at the end of a statement or
     // transaction, where nothing may block (send_buffered_in_background).
     // Awaited, and its error reported, by the next operation.
@@ -218,6 +244,7 @@ impl NatsClient {
             cached_object_stores: HashMap::new(),
             pending_stream_acks: Vec::new(),
             buffered_publishes: Vec::new(),
+            publish_arena: bytes::BytesMut::new(),
             background_send: None,
         }
     }
@@ -262,13 +289,14 @@ impl NatsClient {
     /// when the statement ends (`ctx::send_buffered_at_statement_end`).
     pub(crate) fn buffer_publish(
         &mut self,
-        subject: impl ToString,
+        subject: &str,
         message: impl ToBytes,
         reply: Option<impl ToString>,
         headers: Option<serde_json::Value>,
         batch_size: usize,
     ) -> anyhow::Result<Buffered> {
-        let msg = OutgoingPublish::new(subject, message, reply, headers)?;
+        let msg =
+            OutgoingPublish::new_in(&mut self.publish_arena, subject, message, reply, headers)?;
         let Some(conn) = self.connection.as_ref() else {
             return Ok(Buffered::NotConnected(msg));
         };
