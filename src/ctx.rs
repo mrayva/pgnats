@@ -22,6 +22,10 @@ thread_local! {
     // The last authorization result, for the statement/command/role it was
     // computed in (see `ensure_authorized`).
     static AUTHORIZED: RefCell<Option<(AuthKey, Config)>> = const { RefCell::new(None) };
+    // The portal memory context that already has `statement_end_send` (see
+    // `send_buffered_at_statement_end`), or null.
+    static STATEMENT_END_SEND_CONTEXT: Cell<pg_sys::MemoryContext> =
+        const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// What an authorization result depends on, within one transaction: the
@@ -105,6 +109,73 @@ impl<F: Future> Future for UntilTick<'_, F> {
     }
 }
 
+/// Arranges for this backend's buffered publishes (`pgnats.publish_batch_size`)
+/// to be sent when the current statement ends, whether it succeeds or fails.
+///
+/// PostgreSQL has no statement-end callback for extensions, but the running
+/// portal's memory context is deleted when its statement is done, and an
+/// error deletes it too (during abort cleanup). A reset callback on it
+/// (`PortalContext`, registered once per portal) starts the send there. It
+/// runs during cleanup, where nothing may block or raise an error, so it only
+/// hands the messages to a task on the runtime
+/// (`NatsClient::send_buffered_in_background`); the next pgnats call waits
+/// for that task, so messages keep their order. Outside a portal (a
+/// background worker), the commit/abort hooks, the next pgnats call and
+/// backend exit send the buffer instead.
+pub(crate) fn send_buffered_at_statement_end() {
+    register_xact_end_hooks();
+
+    // SAFETY: a backend global, read on the backend thread.
+    let portal_context = unsafe { pg_sys::PortalContext };
+    if portal_context.is_null() || STATEMENT_END_SEND_CONTEXT.get() == portal_context {
+        return;
+    }
+
+    // SAFETY: the callback struct is allocated in the context it is registered
+    // on, so it lives exactly as long as the registration; PostgreSQL calls it
+    // once, when that context is reset or deleted.
+    unsafe {
+        let callback = pg_sys::MemoryContextAlloc(
+            portal_context,
+            std::mem::size_of::<pg_sys::MemoryContextCallback>(),
+        )
+        .cast::<pg_sys::MemoryContextCallback>();
+        callback.write(pg_sys::MemoryContextCallback {
+            func: Some(statement_end_send),
+            arg: portal_context.cast(),
+            next: std::ptr::null_mut(),
+        });
+        pg_sys::MemoryContextRegisterResetCallback(portal_context, callback);
+    }
+    STATEMENT_END_SEND_CONTEXT.set(portal_context);
+}
+
+/// The memory-context callback from [`send_buffered_at_statement_end`]: starts
+/// sending the buffered publishes. Runs during cleanup (also after an error),
+/// so it must not block, raise an error or unwind into PostgreSQL.
+unsafe extern "C-unwind" fn statement_end_send(arg: *mut std::ffi::c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        let _ = STATEMENT_END_SEND_CONTEXT.try_with(|registered| {
+            if registered.get().cast() == arg {
+                registered.set(std::ptr::null_mut());
+            }
+        });
+        send_buffered_in_background();
+    });
+}
+
+/// Starts sending buffered publishes without waiting, if the context exists
+/// and is not in use. Safe at statement and transaction end: never blocks,
+/// never raises an error.
+fn send_buffered_in_background() {
+    let _ = CTX.try_with(|ctx| {
+        if let Ok(mut ctx) = ctx.try_borrow_mut() {
+            let ctx = &mut *ctx;
+            ctx.nats_connection.send_buffered_in_background(&ctx.rt);
+        }
+    });
+}
+
 /// Makes a rollback discard the acks this transaction pipelined with
 /// `nats_publish_binary_stream_async`/`nats_put_binary_async`. Without it, a
 /// failed ack from a rolled-back transaction stays queued and fails a later,
@@ -119,7 +190,9 @@ pub(crate) fn discard_pending_acks_on_abort() {
 }
 
 /// Registers, once per transaction, the hooks that run at its end: both clear
-/// the cached authorization, and an abort also discards queued acks. pgrx's
+/// the cached authorization and start sending buffered publishes (as
+/// published before the transaction ended, these are not transactional), and
+/// an abort also discards queued acks. pgrx's
 /// transaction callbacks fire once and are then cleared, so the hooks reset
 /// the flag for the next transaction to register again.
 fn register_xact_end_hooks() {
@@ -138,10 +211,12 @@ fn register_xact_end_hooks() {
                 ctx.nats_connection.discard_stream_acks();
             }
         });
+        send_buffered_in_background();
     });
     let _ = pgrx::register_xact_callback(PgXactCallbackEvent::Commit, || {
         XACT_HOOKS_REGISTERED.set(false);
         let _ = AUTHORIZED.try_with(|cached| cached.try_borrow_mut().map(|mut c| c.take()));
+        send_buffered_in_background();
     });
 
     XACT_HOOKS_REGISTERED.set(true);

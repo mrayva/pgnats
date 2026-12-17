@@ -6,6 +6,16 @@ Merges upstream luxms/pgnats 2.2.0 (security review F-001 to F-006, GHSA-6prf-2g
 PostgreSQL 15+ on the Luxms pgrx 0.20.1 fork) into this fork, keeping the fork's
 additions (fork 1.1.1 to 1.1.5 below; those fork releases branched off upstream 1.1.0).
 
+### Added
+
+* `pgnats.publish_batch_size` (default 1, off): a backend collects that many
+  `nats_publish_*` messages and hands them to the NATS client together, sending
+  the rest when the statement ends, before any other pgnats call, and at
+  commit, abort and exit. Each message is still checked when published. Saves a
+  wake-up of the client's I/O thread per message: with 16, about 10% more
+  messages per second for one backend and for 24. See
+  [publish batching](docs/src/configuration.md#publish-batching).
+
 ### Fixed
 
 * Messages published just before a session ends are no longer lost. The exit

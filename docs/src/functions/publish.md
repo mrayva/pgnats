@@ -1,5 +1,10 @@
 # Publish
 
+> [!TIP]
+> To publish many messages from one statement faster, see
+> [publish batching](../configuration.md#publish-batching)
+> (`pgnats.publish_batch_size`).
+
 ## Binary
 
 ```sql

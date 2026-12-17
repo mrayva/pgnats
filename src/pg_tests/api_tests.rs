@@ -431,4 +431,160 @@ mod tests {
             get_res
         );
     }
+
+    /// A subscriber on its own runtime that forwards each payload (as text)
+    /// to the returned channel. Returns once the subscription is active.
+    fn buffered_test_subscriber(
+        subject: &str,
+    ) -> (tokio::runtime::Runtime, std::sync::mpsc::Receiver<String>) {
+        use futures::StreamExt;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let subject = subject.to_string();
+        rt.spawn(async move {
+            let client = async_nats::connect(format!("{NATS_HOST}:{NATS_PORT}"))
+                .await
+                .expect("failed to connect to NATS server");
+            let mut sub = client
+                .subscribe(subject)
+                .await
+                .expect("failed to subscribe");
+            client.flush().await.expect("failed to flush subscription");
+            ready_tx.send(()).unwrap();
+            while let Some(msg) = sub.next().await {
+                if msg_tx
+                    .send(String::from_utf8_lossy(&msg.payload).into_owned())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        ready_rx.recv().unwrap();
+        (rt, msg_rx)
+    }
+
+    /// Collects messages until `n` have arrived (panicking after 5 s), then
+    /// waits `quiet` more and checks that no others arrive.
+    fn receive_exactly(
+        rx: &std::sync::mpsc::Receiver<String>,
+        n: usize,
+        quiet: std::time::Duration,
+    ) -> Vec<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got = Vec::new();
+        while got.len() < n {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(m) => got.push(m),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(got.len(), n, "received {} of {n} messages: {got:?}", got.len());
+        let extra = rx.recv_timeout(quiet);
+        assert!(extra.is_err(), "received more than {n} messages: {got:?} then {extra:?}");
+        got
+    }
+
+    fn unique_subject(name: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("test.{name}.{nanos}")
+    }
+
+    fn texts(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|i| format!("m{i}")).collect()
+    }
+
+    #[pg_test]
+    fn test_pgnats_publish_batch_size_sends_full_batches_then_rest_on_flush() {
+        let subject = unique_subject("publish_batch_size");
+        let (_rt, rx) = buffered_test_subscriber(&subject);
+
+        pgrx::Spi::run("SET pgnats.publish_batch_size = 4").unwrap();
+        for m in texts(0..10) {
+            api::nats_publish_text(&subject, m, None, None).unwrap();
+        }
+
+        // Two full batches go out; the last two messages wait in the buffer.
+        let quiet = std::time::Duration::from_millis(300);
+        assert_eq!(receive_exactly(&rx, 8, quiet), texts(0..8));
+
+        api::nats_publish_flush().unwrap();
+        assert_eq!(receive_exactly(&rx, 2, quiet), texts(8..10));
+    }
+
+    #[pg_test]
+    fn test_pgnats_publish_batch_size_keeps_order_with_unbuffered_publish() {
+        let subject = unique_subject("publish_batch_size_order");
+        let (_rt, rx) = buffered_test_subscriber(&subject);
+
+        pgrx::Spi::run("SET pgnats.publish_batch_size = 100").unwrap();
+        for m in texts(0..3) {
+            api::nats_publish_text(&subject, m, None, None).unwrap();
+        }
+        // Back to unbuffered: this publish sends the three buffered ones first.
+        pgrx::Spi::run("SET pgnats.publish_batch_size = 1").unwrap();
+        api::nats_publish_text(&subject, "m3".to_string(), None, None).unwrap();
+
+        let quiet = std::time::Duration::from_millis(300);
+        assert_eq!(receive_exactly(&rx, 4, quiet), texts(0..4));
+    }
+
+    #[pg_test]
+    fn test_pgnats_publish_batch_size_rejects_bad_rows_at_once() {
+        let subject = unique_subject("publish_batch_size_checks");
+        let (_rt, rx) = buffered_test_subscriber(&subject);
+
+        pgrx::Spi::run("SET pgnats.publish_batch_size = 100").unwrap();
+
+        let res = api::nats_publish_text("bad subject", "x".to_string(), None, None);
+        assert!(res.is_err(), "subject with a space was buffered: {res:?}");
+        let res = api::nats_publish_text(&subject, "x".to_string(), Some("bad reply"), None);
+        assert!(res.is_err(), "reply with a space was buffered: {res:?}");
+        let res = api::nats_publish_binary(&subject, vec![0u8; 64 * 1024 * 1024], None, None);
+        assert!(
+            res.is_err(),
+            "payload over max_payload was buffered: {res:?}"
+        );
+        let headers = pgrx::JsonB(serde_json::json!({ "x-id": 1 }));
+        let res = api::nats_publish_text(&subject, "x".to_string(), None, Some(headers));
+        assert!(res.is_err(), "non-string header was buffered: {res:?}");
+
+        // The rejected rows left nothing behind; a good one still goes through.
+        api::nats_publish_text(&subject, "ok".to_string(), None, None).unwrap();
+        api::nats_publish_flush().unwrap();
+        let quiet = std::time::Duration::from_millis(300);
+        assert_eq!(receive_exactly(&rx, 1, quiet), vec!["ok".to_string()]);
+    }
+
+    #[pg_test]
+    fn test_pgnats_publish_batch_size_sends_at_statement_end() {
+        let subject = unique_subject("publish_batch_size_statement_end");
+        let (_rt, rx) = buffered_test_subscriber(&subject);
+
+        pgrx::Spi::run("SET pgnats.publish_batch_size = 100").unwrap();
+
+        // A cursor runs its query in its own portal; closing the cursor drops
+        // that portal's memory context, as the end of a statement does, which
+        // must send the buffer without any later pgnats call.
+        let query = format!(
+            "SELECT nats_publish_text('{subject}', 'm' || (g - 1)) FROM generate_series(1, 5) g"
+        );
+        pgrx::Spi::connect(|client| {
+            let mut cursor = client.open_cursor(query.as_str(), &[]);
+            let rows = cursor.fetch(100).unwrap();
+            assert_eq!(rows.len(), 5);
+        });
+
+        let quiet = std::time::Duration::from_millis(300);
+        assert_eq!(receive_exactly(&rx, 5, quiet), texts(0..5));
+    }
 }

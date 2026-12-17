@@ -78,6 +78,45 @@ ALTER SYSTEM SET pgnats.subscription_queue_size = '1GB';
 SELECT pg_reload_conf();
 ```
 
+## Publish batching
+
+By default every `nats_publish_*` call hands its message to the NATS client at
+once. A session that publishes many messages per statement (one per row of a
+query, say) can have them handed over in batches instead:
+
+| GUC | Default | Meaning |
+|---|---|---|
+| `pgnats.publish_batch_size` | `1` | Messages a backend collects before sending them together; `1` turns batching off |
+
+```sql
+SET pgnats.publish_batch_size = 16;
+SELECT nats_publish_binary('trades.' || exchange, row_to_msgpack(t)) FROM trades t;
+```
+
+Above 1, each publish is checked at once (subject, reply subject, payload size
+including headers, header values), so a bad row still fails its own statement,
+and then buffered. The buffer is sent when it is full, when the statement ends
+(also when it fails or is cancelled), before any other pgnats call in the
+session (so order is kept with `nats_publish_flush()`, requests, JetStream and
+KV calls), and at commit, abort and backend exit. Publishing stays
+non-transactional, as without batching: a rollback does not take messages back.
+
+Handing messages over in bursts saves a wake-up of the client's I/O thread per
+message. With `nats_publish_binary` from one backend, `16` raised the publish
+rate by about 10%; with 24 backends, by about 10% (`64`: about 13%). Use it for
+bulk publishing, and keep it below the foreign server's `capacity` option
+(default 128): a batch larger than the client's command buffer is slower.
+
+Trade-offs:
+
+* Messages wait for their statement to end. A statement that publishes and
+  then keeps running (a long procedure, `pg_sleep`) sends its last messages
+  late.
+* An error sending the end-of-statement batch (the connection was lost, say) is
+  reported by the session's next pgnats call, as "sending publishes buffered by
+  an earlier statement failed".
+
+Any user can set it, for a session, role or database.
 
 ## Notification payload example
 

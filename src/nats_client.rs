@@ -70,11 +70,127 @@ async fn drain_stream_acks(
     Ok(count)
 }
 
-
 /// How long closing a connection (backend exit, config change) waits for
 /// async-nats to write messages that are still buffered; see
 /// [`NatsClient::invalidate_connection`].
 const FLUSH_ON_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A core NATS publish: the message as `nats_publish_*` received it, ready to
+/// hand to the client. Held in [`NatsClient::buffered_publishes`] when
+/// `pgnats.publish_batch_size` is above 1.
+pub(crate) struct OutgoingPublish {
+    subject: String,
+    payload: Vec<u8>,
+    reply: Option<String>,
+    headers: Option<async_nats::HeaderMap>,
+}
+
+impl OutgoingPublish {
+    fn new(
+        subject: impl ToString,
+        message: impl ToBytes,
+        reply: Option<impl ToString>,
+        headers: Option<serde_json::Value>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            subject: subject.to_string(),
+            payload: message.to_bytes()?,
+            reply: reply.map(|r| r.to_string()),
+            headers: headers.map(extract_headers).transpose()?,
+        })
+    }
+
+    /// The checks async-nats makes when a message is published (subject and
+    /// reply framing, payload size), made before the message is buffered, so
+    /// a bad row fails its own `nats_publish_*` call rather than whichever
+    /// later call sends the buffer.
+    fn check(&self, conn: &Client) -> anyhow::Result<()> {
+        // async-nats's publish-subject rule (is_valid_publish_subject, not
+        // public): not empty, and no space, tab, CR or LF.
+        fn valid_subject(s: &str) -> bool {
+            !s.is_empty() && !s.bytes().any(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        }
+        anyhow::ensure!(
+            valid_subject(&self.subject),
+            "invalid subject: {:?}",
+            self.subject
+        );
+        if let Some(reply) = &self.reply {
+            anyhow::ensure!(valid_subject(reply), "invalid reply subject: {reply:?}");
+        }
+
+        // async-nats counts the serialized header block too (HeaderMap::wire_len,
+        // not public): "NATS/1.0\r\n", "<key>: <value>\r\n" per value, "\r\n".
+        let headers_len = self
+            .headers
+            .as_ref()
+            .filter(|h| !h.is_empty())
+            .map_or(0, |h| {
+                h.iter().fold(12, |len, (k, vs)| {
+                    len + vs
+                        .iter()
+                        .map(|v| AsRef::<[u8]>::as_ref(k).len() + v.as_str().len() + 4)
+                        .sum::<usize>()
+                })
+            });
+        let size = headers_len + self.payload.len();
+        let max = conn.max_payload();
+        anyhow::ensure!(
+            size <= max,
+            "message too large: {size} bytes, the server's max_payload is {max}"
+        );
+        Ok(())
+    }
+
+    async fn send(self, conn: &Client) -> anyhow::Result<()> {
+        let payload = self.payload.into();
+        match (self.reply, self.headers) {
+            (Some(reply), Some(headers)) => {
+                conn.publish_with_reply_and_headers(self.subject, reply, headers, payload)
+                    .await?
+            }
+            (Some(reply), None) => {
+                conn.publish_with_reply(self.subject, reply, payload)
+                    .await?
+            }
+            (None, Some(headers)) => {
+                conn.publish_with_headers(self.subject, headers, payload)
+                    .await?
+            }
+            (None, None) => conn.publish(self.subject, payload).await?,
+        }
+        Ok(())
+    }
+}
+
+/// Sends `msgs` in order, stopping at the first failure (the rest are dropped:
+/// a failure here means the client's connection is closed).
+async fn send_publishes(conn: &Client, msgs: Vec<OutgoingPublish>) -> anyhow::Result<()> {
+    for msg in msgs {
+        msg.send(conn).await?;
+    }
+    Ok(())
+}
+
+/// The result of a background send (see [`NatsClient::send_buffered_in_background`]).
+async fn background_send_result(
+    handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    handle
+        .await
+        .map_err(|e| anyhow::anyhow!("sending buffered publishes failed: {e}"))?
+        .map_err(|e| e.context("sending publishes buffered by an earlier statement failed"))
+}
+
+/// What [`NatsClient::buffer_publish`] did with a message.
+pub(crate) enum Buffered {
+    /// Buffered.
+    Added,
+    /// Buffered, and the buffer is full: send it ([`NatsClient::send_buffered`]).
+    Full,
+    /// Not buffered yet: there is no connection to check it against.
+    NotConnected(OutgoingPublish),
+}
 
 pub struct NatsClient {
     connection: Option<Client>,
@@ -93,6 +209,13 @@ pub struct NatsClient {
     // Keeping the future alive here instead is what makes a later flush
     // able to see a real failure rather than silently losing the row.
     pending_stream_acks: Vec<async_nats::jetstream::context::PublishAckFuture>,
+    // Publishes held back by pgnats.publish_batch_size, oldest first. Sent by
+    // send_buffered() before any other operation, so they keep their order.
+    buffered_publishes: Vec<OutgoingPublish>,
+    // A send of buffered publishes started at the end of a statement or
+    // transaction, where nothing may block (send_buffered_in_background).
+    // Awaited, and its error reported, by the next operation.
+    background_send: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
 }
 
 impl NatsClient {
@@ -105,6 +228,8 @@ impl NatsClient {
             cached_buckets: HashMap::new(),
             cached_object_stores: HashMap::new(),
             pending_stream_acks: Vec::new(),
+            buffered_publishes: Vec::new(),
+            background_send: None,
         }
     }
 
@@ -138,6 +263,91 @@ impl NatsClient {
         }
 
         Ok(())
+    }
+
+    /// [`Self::publish`] for `pgnats.publish_batch_size` = `batch_size` > 1,
+    /// without waiting: checks the message and adds it to the buffer. The
+    /// caller then sends the buffer if it is full ([`Buffered::Full`]), or
+    /// connects first ([`Buffered::NotConnected`], see
+    /// [`Self::connect_and_buffer`]), and arranges for the rest to be sent
+    /// when the statement ends (`ctx::send_buffered_at_statement_end`).
+    pub(crate) fn buffer_publish(
+        &mut self,
+        subject: impl ToString,
+        message: impl ToBytes,
+        reply: Option<impl ToString>,
+        headers: Option<serde_json::Value>,
+        batch_size: usize,
+    ) -> anyhow::Result<Buffered> {
+        let msg = OutgoingPublish::new(subject, message, reply, headers)?;
+        let Some(conn) = self.connection.as_ref() else {
+            return Ok(Buffered::NotConnected(msg));
+        };
+        msg.check(conn)?;
+        self.buffered_publishes.push(msg);
+        Ok(if self.buffered_publishes.len() >= batch_size {
+            Buffered::Full
+        } else {
+            Buffered::Added
+        })
+    }
+
+    /// The rest of [`Self::buffer_publish`] when there was no connection yet:
+    /// connects, then checks and buffers `msg`, sending the buffer if full.
+    pub(crate) async fn connect_and_buffer(
+        &mut self,
+        msg: OutgoingPublish,
+        batch_size: usize,
+    ) -> anyhow::Result<()> {
+        msg.check(self.connected().await?)?;
+        self.buffered_publishes.push(msg);
+        if self.buffered_publishes.len() >= batch_size {
+            self.send_buffered().await?;
+        }
+        Ok(())
+    }
+
+    /// Sends the buffered publishes, after waiting for any background send
+    /// (whose error, if any, is returned).
+    pub async fn send_buffered(&mut self) -> anyhow::Result<()> {
+        let earlier = match self.background_send.take() {
+            Some(handle) => background_send_result(handle).await,
+            None => Ok(()),
+        };
+        let now = if self.buffered_publishes.is_empty() {
+            Ok(())
+        } else {
+            let msgs = std::mem::take(&mut self.buffered_publishes);
+            match self.connected().await {
+                Ok(conn) => send_publishes(conn, msgs).await,
+                Err(e) => Err(e),
+            }
+        };
+        earlier.and(now)
+    }
+
+    /// Starts sending the buffered publishes on the runtime without waiting,
+    /// for where the backend must not block: statement end (a memory-context
+    /// callback) and the end of a transaction. Chained after any earlier
+    /// background send, and awaited by the next operation, so order holds.
+    /// Without a connection the buffer is kept for the next operation.
+    pub fn send_buffered_in_background(&mut self, rt: &tokio::runtime::Runtime) {
+        if self.buffered_publishes.is_empty() {
+            return;
+        }
+        let Some(conn) = self.connection.clone() else {
+            return;
+        };
+        let msgs = std::mem::take(&mut self.buffered_publishes);
+        let earlier = self.background_send.take();
+        self.background_send = Some(rt.spawn(async move {
+            let earlier = match earlier {
+                Some(handle) => background_send_result(handle).await,
+                None => Ok(()),
+            };
+            let now = send_publishes(&conn, msgs).await;
+            earlier.and(now)
+        }));
     }
 
     /// Send a request to `subject` and await a single reply, bounded by `timeout`.
@@ -385,6 +595,18 @@ impl NatsClient {
     }
 
     pub async fn invalidate_connection(&mut self) {
+        // Send what is still buffered on this connection first, under the
+        // same rules as the flush below: bounded, and skipped when the client
+        // is not connected (those messages could not be sent anyway).
+        let connected = self.connection.as_ref().is_some_and(|conn| {
+            conn.connection_state() == async_nats::connection::State::Connected
+        });
+        if connected {
+            let _ = tokio::time::timeout(FLUSH_ON_CLOSE_TIMEOUT, self.send_buffered()).await;
+        }
+        self.buffered_publishes.clear();
+        self.background_send = None;
+
         let connection = { self.connection.take() };
 
         {
@@ -540,8 +762,32 @@ impl NatsClient {
 }
 
 impl NatsClient {
-    #[allow(clippy::expect_used)]
+    /// The connection, for an operation: buffered publishes are sent first,
+    /// so they reach NATS before anything this operation does.
     async fn get_connection(&mut self) -> anyhow::Result<&Client> {
+        if self.has_buffered() {
+            self.send_buffered_boxed().await?;
+        }
+        self.connected().await
+    }
+
+    /// Whether buffered publishes (or a background send) are waiting.
+    fn has_buffered(&self) -> bool {
+        !self.buffered_publishes.is_empty() || self.background_send.is_some()
+    }
+
+    /// [`Self::send_buffered`] behind a box: kept out of line so that every
+    /// operation's future stays as small as it was without buffering.
+    #[cold]
+    fn send_buffered_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>> {
+        Box::pin(self.send_buffered())
+    }
+
+    /// The connection, connecting if needed, without sending buffered publishes.
+    #[allow(clippy::expect_used)]
+    async fn connected(&mut self) -> anyhow::Result<&Client> {
         if self.connection.is_none() {
             self.initialize_connection().await?;
         }
@@ -554,6 +800,9 @@ impl NatsClient {
 
     #[allow(clippy::expect_used)]
     async fn get_jetstream(&mut self) -> anyhow::Result<&Context> {
+        if self.has_buffered() {
+            self.send_buffered_boxed().await?;
+        }
         if self.connection.is_none() {
             self.initialize_connection().await?;
         }

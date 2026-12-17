@@ -29,6 +29,27 @@ pub static REQUEST_TIMEOUT_MAX_MS: GucSetting<i32> = GucSetting::<i32>::new(60_0
 /// worker starts. Default 256 MB.
 pub static SUBSCRIPTION_QUEUE_SIZE_KB: GucSetting<i32> = GucSetting::<i32>::new(256 * 1024);
 
+/// How many `nats_publish_*` messages a backend collects before handing them
+/// to the NATS client together. 1 (the default) sends each one at once.
+///
+/// Above 1, a publish is checked (subject, reply, payload size, headers) and
+/// buffered; the buffer is sent when it is full, when the statement ends
+/// (also when it fails), before any other pgnats operation in the session,
+/// and at commit, abort and backend exit. Handing messages over in bursts
+/// saves the per-message wake-up of the client's I/O thread: measured with
+/// `nats_publish_binary`, 16 raised the publish rate by about 10% for one
+/// backend and for 24 (64: about 13% for 24 backends).
+/// Messages wait for their statement to end, so a statement that publishes
+/// and then keeps running (a long procedure, a sleep) sends its last few
+/// messages late. Any user can set it for their own session.
+pub static PUBLISH_BATCH_SIZE: GucSetting<i32> = GucSetting::<i32>::new(1);
+
+/// [`PUBLISH_BATCH_SIZE`] as a count, at least 1. Must be called on a
+/// PostgreSQL thread.
+pub fn publish_batch_size() -> usize {
+    PUBLISH_BATCH_SIZE.get().max(1) as usize
+}
+
 /// [`SUBSCRIPTION_QUEUE_SIZE_KB`] in bytes. Must be called on a PostgreSQL thread.
 pub fn subscription_queue_bytes() -> usize {
     (SUBSCRIPTION_QUEUE_SIZE_KB.get().max(1) as usize).saturating_mul(1024)
@@ -47,6 +68,20 @@ pub(crate) fn init() {
         1,
         i32::MAX,
         GucContext::Suset,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_int_guc(
+        c"pgnats.publish_batch_size",
+        c"Number of nats_publish_* messages a backend collects before sending them together.",
+        c"1 (the default) sends each message at once. Above 1, messages are checked and buffered, \
+         and the buffer is sent when full, when the statement ends, before any other pgnats call, \
+         and at commit, abort and backend exit. Keep it below the foreign server's capacity option \
+         (default 128).",
+        &PUBLISH_BATCH_SIZE,
+        1,
+        10_000,
+        GucContext::Userset,
         GucFlags::default(),
     );
 
