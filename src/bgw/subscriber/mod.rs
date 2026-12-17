@@ -32,8 +32,8 @@ use crate::{
             context::SubscriberContext,
             message::{InternalWorkerMessage, SubscriberMessage},
             pg_api::{
-                call_function, delete_subject_callback, insert_subject_callback,
-                run_in_subtransaction, run_in_transaction,
+                call_function, call_function_array, callback_takes_array, delete_subject_callback,
+                insert_subject_callback, run_in_subtransaction, run_in_transaction, CallError,
             },
         },
         LAUNCHER_MESSAGE_BUS, SUBSCRIPTIONS_TABLE_NAME,
@@ -375,11 +375,17 @@ fn background_worker_subscriber_main_internal<const N: usize>(
     Ok(())
 }
 
+/// One subject's payloads within a batch, in arrival order.
+type SubjectPayloads = (Arc<str>, Vec<Arc<[u8]>>);
+
 /// Runs the callbacks of several messages in one transaction
-/// (`pgnats.subscription_batch_size` > 1), each call in its own
-/// subtransaction: a failed callback undoes only its own writes, as it would
-/// in a transaction of its own. Saves a commit, and its WAL flush, per message.
-/// If the commit itself fails, the whole batch is rolled back and logged.
+/// (`pgnats.subscription_batch_size` > 1). Messages are grouped by subject
+/// (subjects in order of their first message, each subject's payloads in
+/// arrival order). A callback taking `bytea[]` is called once per subject
+/// with all its payloads; one taking `bytea` once per message. Every call
+/// runs in its own subtransaction, so a failed call undoes only its own
+/// writes. Saves a commit, and its WAL flush, per message. If the commit
+/// itself fails, the whole batch is rolled back and logged.
 fn run_callback_batch(
     ctx: &mut SubscriberContext,
     batch: Vec<InternalWorkerMessage>,
@@ -388,23 +394,45 @@ fn run_callback_batch(
 ) {
     let count = batch.len();
     let mut other = Vec::new();
+    let mut groups: Vec<SubjectPayloads> = Vec::new();
+    for message in batch {
+        match message {
+            InternalWorkerMessage::CallbackCall { subject, data } => {
+                match groups.iter_mut().find(|(s, _)| *s == subject) {
+                    Some((_, payloads)) => payloads.push(data),
+                    None => groups.push((subject, vec![data])),
+                }
+            }
+            // The callback lane carries only callbacks; handle anything
+            // else after the transaction, as the unbatched path would.
+            message => other.push(message),
+        }
+    }
 
     let result = run_in_transaction(|| {
-        for message in batch {
-            match message {
-                InternalWorkerMessage::CallbackCall { subject, data } => {
-                    debug!(
-                        context = db_name,
-                        "Dispatching callbacks for subject '{}'", subject
-                    );
-                    ctx.handle_callback(&subject, data, db_name, |callback, data| {
-                        run_in_subtransaction(|| call_function(callback, data))
-                    });
+        for (subject, payloads) in &groups {
+            debug!(
+                context = db_name,
+                "Dispatching callbacks for subject '{}' ({} messages)",
+                subject,
+                payloads.len()
+            );
+            ctx.handle_callback_batch(subject, payloads, db_name, |callback, payloads| {
+                if run_in_subtransaction(|| callback_takes_array(callback))? {
+                    return run_in_subtransaction(|| call_function_array(callback, payloads));
                 }
-                // The callback lane carries only callbacks; handle anything
-                // else after the transaction, as the unbatched path would.
-                message => other.push(message),
-            }
+                for data in payloads {
+                    match run_in_subtransaction(|| call_function(callback, data)) {
+                        Ok(()) => {}
+                        Err(CallError::NotFound) => return Err(CallError::NotFound),
+                        Err(CallError::Other(err)) => warn!(
+                            context = db_name,
+                            "Error while calling subscriber function '{callback}': {err:?}",
+                        ),
+                    }
+                }
+                Ok(())
+            });
         }
         Ok(())
     });

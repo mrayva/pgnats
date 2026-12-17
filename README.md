@@ -492,7 +492,7 @@ SELECT nats_publish_jsonb_stream(
 ### 📡 Subscribe to Subjects
 
 > [!WARNING]
-> The specified PostgreSQL function **must accept a single argument of type `bytea`**, which contains the message payload from NATS.
+> The specified PostgreSQL function **must accept a single argument of type `bytea`**, which contains the message payload from NATS, or of type `bytea[]`, which receives several payloads at once when `pgnats.subscription_batch_size` is above 1 (see [array callbacks](docs/src/configuration.md#array-callbacks)).
 
 ```sql
 -- Subscribe a PostgreSQL function to a NATS subject

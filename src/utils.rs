@@ -213,12 +213,13 @@ pub(crate) fn resolve_config_path(path: &str) -> anyhow::Result<PathBuf> {
     Ok(root.join(path))
 }
 
-/// Resolve precisely one bytea input, preserving SQL identifier boundaries.
+/// Resolve precisely one bytea (or bytea[]) input, preserving SQL identifier boundaries.
 /// Both the function and its namespace must be controlled by superusers because
 /// the subscriber executes it with its own privileged identity.
 pub fn resolve_bytea_name(func_oid: sys::Oid) -> anyhow::Result<Option<String>> {
     let name = pgrx::Spi::get_one_with_args::<String>(
-        r#"SELECT CASE WHEN p.pronargs = 1 AND p.proargtypes[0] = 'pg_catalog.bytea'::pg_catalog.regtype
+        r#"SELECT CASE WHEN p.pronargs = 1
+                     AND p.proargtypes[0] IN ('pg_catalog.bytea'::pg_catalog.regtype, 'pg_catalog.bytea[]'::pg_catalog.regtype)
                      AND p.prokind = 'f' AND owner.rolsuper
                      AND (ns_owner.rolsuper OR
                          (ns_owner.rolname = 'pg_database_owner' AND db_owner.rolsuper))
@@ -234,7 +235,7 @@ pub fn resolve_bytea_name(func_oid: sys::Oid) -> anyhow::Result<Option<String>> 
     )?;
     anyhow::ensure!(
         name.is_some(),
-        "Callback must have one bytea input and a superuser-owned function and schema"
+        "Callback must have one bytea or bytea[] input and a superuser-owned function and schema"
     );
     Ok(name)
 }

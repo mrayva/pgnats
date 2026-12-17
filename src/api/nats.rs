@@ -777,7 +777,9 @@ fn submit_to_launcher(msg: crate::bgw::launcher::message::LauncherMessage) -> an
 ///
 /// # Warning
 /// The specified PostgreSQL function **must accept a single argument of type `bytea`**,
-/// which will contain the message payload received from NATS.
+/// which will contain the message payload received from NATS, **or of type `bytea[]`**:
+/// with `pgnats.subscription_batch_size` above 1, such a function is called once per
+/// subject and batch with all of the batch's payloads for that subject, in arrival order.
 #[pg_extern]
 #[cfg(feature = "sub")]
 pub fn nats_subscribe(subject: String, fn_oid: pg_sys::Oid) -> anyhow::Result<()> {

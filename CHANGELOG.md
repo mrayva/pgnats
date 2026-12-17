@@ -23,6 +23,14 @@ additions (fork 1.1.1 to 1.1.5 below; those fork releases branched off upstream 
   inserting callback went from 4.7 to 2.7 µs per message at 16-64 on a disk
   whose flush takes 1 µs, more on real disks. See
   [subscription callback batching](docs/src/configuration.md#subscription-callback-batching).
+* Array callbacks: `nats_subscribe` also accepts a function taking `bytea[]`.
+  With `pgnats.subscription_batch_size` above 1, it is called once per subject
+  in each batch with that subject's payloads in arrival order (one-element
+  arrays when batching is off), so it can store them with one set-based
+  statement. An inserting callback used 0.5 µs of worker CPU per message at a
+  batch size of 64, against 2.4-2.5 µs as a `bytea` callback. Batches are now
+  dispatched grouped by subject. See
+  [array callbacks](docs/src/configuration.md#array-callbacks).
 * The subscriber worker now reloads its configuration on SIGHUP
   (`pg_reload_conf()`).
 * Subscription callbacks reuse a saved plan of `SELECT callback($1)` instead of

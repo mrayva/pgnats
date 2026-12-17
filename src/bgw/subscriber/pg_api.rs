@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     mem::ManuallyDrop,
     rc::Rc,
+    sync::Arc,
 };
 
 use pgrx::{
@@ -134,7 +135,15 @@ pub fn delete_subject_callback(
 //
 // The cache is never dropped: freeing plans from a thread-local destructor at
 // process exit would run SPI after PostgreSQL has started shutting down.
-type CallbackPlans = (u64, HashMap<String, Rc<OwnedPreparedStatement>>);
+/// A verified callback and the saved plan that calls it.
+pub(crate) struct ResolvedCallback {
+    plan: OwnedPreparedStatement,
+    /// The function takes `bytea[]` (all of a batch's payloads for its
+    /// subject in one call) instead of one `bytea` per message.
+    takes_array: bool,
+}
+
+type CallbackPlans = (u64, HashMap<String, Rc<ResolvedCallback>>);
 
 thread_local! {
     static RESOLVED_CALLBACKS: ManuallyDrop<RefCell<CallbackPlans>> =
@@ -176,7 +185,7 @@ fn register_catalog_invalidation() {
     INVALIDATION_REGISTERED.set(true);
 }
 
-fn cached_callback_plan(callback: &str) -> Option<Rc<OwnedPreparedStatement>> {
+fn cached_callback_plan(callback: &str) -> Option<Rc<ResolvedCallback>> {
     let generation = CATALOG_GENERATION.get();
     // The removed plans are freed after the borrow ends: SPI_freeplan does
     // not call back into this cache, but keep it out of the borrow anyway.
@@ -192,7 +201,7 @@ fn cached_callback_plan(callback: &str) -> Option<Rc<OwnedPreparedStatement>> {
     plan
 }
 
-fn remember_callback_plan(callback: &str, plan: Rc<OwnedPreparedStatement>, generation: u64) {
+fn remember_callback_plan(callback: &str, plan: Rc<ResolvedCallback>, generation: u64) {
     RESOLVED_CALLBACKS.with(|cache| {
         let (cached_generation, plans) = &mut *cache.borrow_mut();
         // Only keep it if no invalidation arrived while it was being resolved.
@@ -202,60 +211,117 @@ fn remember_callback_plan(callback: &str, plan: Rc<OwnedPreparedStatement>, gene
     });
 }
 
-pub fn call_function(callback: &str, data: &[u8]) -> Result<(), CallError> {
-    PgTryBuilder::new(|| {
-        Spi::connect_mut(|client| {
-            let plan = match cached_callback_plan(callback) {
-                Some(plan) => plan,
-                None => {
-                    register_catalog_invalidation();
-                    let generation = CATALOG_GENERATION.get();
-                    // Resolve text as a PostgreSQL function signature, never as
-                    // SQL. Recheck ownership for persisted subscriptions and
-                    // owner changes.
-                    let signature = format!("{callback}(pg_catalog.bytea)");
-                    let oid = Spi::get_one_with_args::<pgrx::pg_sys::Oid>(
-                        "SELECT pg_catalog.to_regprocedure($1)::pg_catalog.oid",
-                        &[signature.into()],
-                    )
-                    .map_err(|err| CallError::Other(err.into()))?
-                    .ok_or(CallError::NotFound)?;
-                    let name = crate::utils::resolve_bytea_name(oid)
-                        .map_err(CallError::Other)?
-                        .ok_or(CallError::NotFound)?;
-                    let sql = format!("SELECT {name}($1)");
-                    let plan = Rc::new(
-                        client
-                            .prepare_mut(sql.as_str(), &[PgOid::BuiltIn(PgBuiltInOids::BYTEAOID)])
-                            .map_err(|err| CallError::Other(err.into()))?
-                            .keep(),
-                    );
-                    remember_callback_plan(callback, plan.clone(), generation);
-                    plan
+/// Looks up (or verifies, plans and caches) the callback. Must run inside an
+/// SPI connection.
+fn resolve_callback(
+    client: &pgrx::spi::SpiClient<'_>,
+    callback: &str,
+) -> Result<Rc<ResolvedCallback>, CallError> {
+    if let Some(resolved) = cached_callback_plan(callback) {
+        return Ok(resolved);
+    }
+    register_catalog_invalidation();
+    let generation = CATALOG_GENERATION.get();
+    // Resolve text as a PostgreSQL function signature, never as SQL: one
+    // bytea, or else one bytea[]. Recheck ownership for persisted
+    // subscriptions and owner changes.
+    let mut found = None;
+    for (arg_type, takes_array) in [("pg_catalog.bytea", false), ("pg_catalog.bytea[]", true)] {
+        let signature = format!("{callback}({arg_type})");
+        let oid = Spi::get_one_with_args::<pgrx::pg_sys::Oid>(
+            "SELECT pg_catalog.to_regprocedure($1)::pg_catalog.oid",
+            &[signature.into()],
+        )
+        .map_err(|err| CallError::Other(err.into()))?;
+        if let Some(oid) = oid {
+            found = Some((oid, takes_array));
+            break;
+        }
+    }
+    let (oid, takes_array) = found.ok_or(CallError::NotFound)?;
+    let name = crate::utils::resolve_bytea_name(oid)
+        .map_err(CallError::Other)?
+        .ok_or(CallError::NotFound)?;
+    let sql = format!("SELECT {name}($1)");
+    let arg_type = if takes_array {
+        PgBuiltInOids::BYTEAARRAYOID
+    } else {
+        PgBuiltInOids::BYTEAOID
+    };
+    let resolved = Rc::new(ResolvedCallback {
+        plan: client
+            .prepare_mut(sql.as_str(), &[PgOid::BuiltIn(arg_type)])
+            .map_err(|err| CallError::Other(err.into()))?
+            .keep(),
+        takes_array,
+    });
+    remember_callback_plan(callback, resolved.clone(), generation);
+    Ok(resolved)
+}
+
+/// Runs `body`, turning a PostgreSQL error into a `CallError`. The caller
+/// must then abort the (sub)transaction it ran in.
+fn catch_call<T>(
+    body: impl FnOnce() -> Result<T, CallError> + std::panic::UnwindSafe,
+) -> Result<T, CallError> {
+    PgTryBuilder::new(body)
+        .catch_others(|e| match e {
+            pgrx::pg_sys::panic::CaughtError::PostgresError(err) => {
+                if err.sql_error_code() == PgSqlErrorCode::ERRCODE_UNDEFINED_FUNCTION {
+                    Err(CallError::NotFound)
+                } else {
+                    Err(CallError::Other(anyhow::anyhow!(
+                        "Code '{}': {}. ({:?})",
+                        err.sql_error_code(),
+                        err.message(),
+                        err.hint()
+                    )))
                 }
+            }
+            _ => Err(CallError::Other(anyhow::anyhow!("{e:?}"))),
+        })
+        .execute()
+}
+
+/// Whether the callback takes `bytea[]`. Resolves and caches it.
+pub fn callback_takes_array(callback: &str) -> Result<bool, CallError> {
+    catch_call(|| Spi::connect_mut(|client| Ok(resolve_callback(client, callback)?.takes_array)))
+}
+
+/// Calls the callback with one message: as `bytea`, or as a one-element
+/// `bytea[]` for an array callback.
+pub fn call_function(callback: &str, data: &[u8]) -> Result<(), CallError> {
+    catch_call(|| {
+        Spi::connect_mut(|client| {
+            let resolved = resolve_callback(client, callback)?;
+            let result = if resolved.takes_array {
+                client.update(&resolved.plan, None, &[vec![data].into()])
+            } else {
+                client.update(&resolved.plan, None, &[data.into()])
             };
+            let _ = result.map_err(|err| CallError::Other(err.into()))?;
+            Ok(())
+        })
+    })
+}
+
+/// Calls an array callback once with several messages' payloads, in order.
+pub fn call_function_array(callback: &str, payloads: &[Arc<[u8]>]) -> Result<(), CallError> {
+    catch_call(|| {
+        Spi::connect_mut(|client| {
+            let resolved = resolve_callback(client, callback)?;
+            if !resolved.takes_array {
+                return Err(CallError::Other(anyhow::anyhow!(
+                    "callback '{callback}' does not take bytea[]"
+                )));
+            }
+            let array: Vec<&[u8]> = payloads.iter().map(|p| &**p).collect();
             let _ = client
-                .update(&*plan, None, &[data.into()])
+                .update(&resolved.plan, None, &[array.into()])
                 .map_err(|err| CallError::Other(err.into()))?;
             Ok(())
         })
     })
-    .catch_others(|e| match e {
-        pgrx::pg_sys::panic::CaughtError::PostgresError(err) => {
-            if err.sql_error_code() == PgSqlErrorCode::ERRCODE_UNDEFINED_FUNCTION {
-                Err(CallError::NotFound)
-            } else {
-                Err(CallError::Other(anyhow::anyhow!(
-                    "Code '{}': {}. ({:?})",
-                    err.sql_error_code(),
-                    err.message(),
-                    err.hint()
-                )))
-            }
-        }
-        _ => Err(CallError::Other(anyhow::anyhow!("{e:?}"))),
-    })
-    .execute()
 }
 
 /// Runs `body` in a transaction of its own: commits when it returns `Ok`, and
@@ -314,9 +380,9 @@ pub fn run_in_transaction(body: impl FnOnce() -> Result<(), CallError>) -> Resul
 ///
 /// Pending invalidations are applied first, so a catalog change committed by
 /// another session is seen before the call, as it is at transaction start.
-pub fn run_in_subtransaction(
-    body: impl FnOnce() -> Result<(), CallError>,
-) -> Result<(), CallError> {
+pub fn run_in_subtransaction<T>(
+    body: impl FnOnce() -> Result<T, CallError>,
+) -> Result<T, CallError> {
     // SAFETY: called on the worker's main thread inside a transaction; the
     // memory context and resource owner are restored as PL/pgSQL does around
     // its exception blocks.

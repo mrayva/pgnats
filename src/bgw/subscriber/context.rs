@@ -129,6 +129,17 @@ impl SubscriberContext {
         self.nats.run_callbacks(subject, db_name, data, callback);
     }
 
+    pub fn handle_callback_batch(
+        &mut self,
+        subject: &str,
+        payloads: &[Arc<[u8]>],
+        db_name: &str,
+        callback: impl Fn(&str, &[Arc<[u8]>]) -> Result<(), CallError>,
+    ) {
+        self.nats
+            .run_callbacks_batch(subject, db_name, payloads, callback);
+    }
+
     pub fn send_notification(&self) -> anyhow::Result<()> {
         let config = &self.config;
         let status = self.status;

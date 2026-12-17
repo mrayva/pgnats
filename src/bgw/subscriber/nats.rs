@@ -129,6 +129,38 @@ impl NatsConnectionState {
         }
     }
 
+    /// Like `run_callbacks`, for several payloads of one subject: `callback`
+    /// gets each function name with all the payloads, in arrival order.
+    pub(super) fn run_callbacks_batch(
+        &mut self,
+        subject: &str,
+        db_name: &str,
+        payloads: &[Arc<[u8]>],
+        callback: impl Fn(&str, &[Arc<[u8]>]) -> Result<(), CallError>,
+    ) {
+        if let Some(subject) = self.subscriptions.get_mut(subject) {
+            subject
+                .funcs
+                .retain(|fnname| match callback(fnname, payloads) {
+                    Ok(()) => true,
+                    Err(CallError::NotFound) => {
+                        warn!(
+                            context = db_name,
+                            "Function '{fnname}' was dropped, unregistering...",
+                        );
+                        false
+                    }
+                    Err(CallError::Other(err)) => {
+                        warn!(
+                            context = db_name,
+                            "Error while calling subscriber function '{fnname}': {err:?}",
+                        );
+                        true
+                    }
+                });
+        }
+    }
+
     pub(super) fn reconnect_nats(
         &mut self,
         config: &NatsConnectionOptions,

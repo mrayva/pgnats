@@ -122,6 +122,44 @@ Trade-offs:
   snapshot checks in other sessions get slower while the batch runs. Keep
   `subscription_batch_size` × callbacks per subject at 64 or less.
 
+### Array callbacks
+
+A callback can take `bytea[]` instead of `bytea`. With
+`subscription_batch_size` above 1, it is then called once per subject in each
+batch, with all of that subject's payloads in arrival order, so it can handle
+them as a set, with one `INSERT ... SELECT ... FROM unnest($1)` instead of one
+`INSERT` per message:
+
+```sql
+CREATE FUNCTION public.store_events(payloads bytea[]) RETURNS void
+    LANGUAGE sql AS $$ INSERT INTO events(body) SELECT unnest(payloads) $$;
+SELECT nats_subscribe('events.>', 'public.store_events'::regproc);
+```
+
+Same benchmark as above, worker CPU per message for an inserting callback:
+
+| Callback | `16` | `64` | `256` |
+|---|---|---|---|
+| `bytea`, one `INSERT` per message | — | 2.4–2.5 µs | — |
+| `bytea[]`, one `INSERT ... SELECT unnest(...)` per call | 0.8 µs | 0.5 µs | 0.4–0.6 µs |
+
+With batching off (`1`), an array callback is called with a one-element array
+per message (about 5 µs per message, a little slower than a `bytea` callback).
+
+How a batch is dispatched:
+
+* Its messages are grouped by subject: subjects in the order of their first
+  message, each subject's payloads in arrival order. Messages on different
+  subjects can therefore run in a different order than they arrived; the
+  order within a subject is kept.
+* For each subject, each of its callbacks runs in its own subtransaction: an
+  array callback once, with all the payloads, a `bytea` callback once per
+  payload. Both kinds can subscribe to the same subject.
+* A failing array call undoes all of its own writes for that subject and
+  batch; to keep the good messages, handle bad ones inside the function.
+* An array callback uses one subtransaction per call, not per message, so it
+  is not limited by the 64-subtransaction advice above.
+
 ## Publish batching
 
 By default every `nats_publish_*` call hands its message to the NATS client at

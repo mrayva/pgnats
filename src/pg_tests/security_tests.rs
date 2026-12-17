@@ -151,6 +151,91 @@ mod tests {
     }
 
     #[pg_test]
+    fn test_array_callback() {
+        use std::sync::Arc;
+
+        use crate::{
+            bgw::subscriber::pg_api::{
+                call_function, call_function_array, callback_takes_array, run_in_subtransaction,
+            },
+            utils::resolve_bytea_name,
+        };
+
+        Spi::run(
+            r#"
+            CREATE TABLE public.pgnats_array_result(n int, value text);
+            CREATE FUNCTION public.pgnats_array_callback(b bytea[]) RETURNS void
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    INSERT INTO public.pgnats_array_result
+                        SELECT cardinality(b), convert_from(x, 'UTF8') FROM unnest(b) x;
+                    IF EXISTS (SELECT FROM unnest(b) x WHERE convert_from(x, 'UTF8') = 'bad') THEN
+                        RAISE EXCEPTION 'array callback failed';
+                    END IF;
+                END $$;
+            CREATE FUNCTION public.pgnats_text_array_callback(b text[]) RETURNS void
+                LANGUAGE sql AS 'SELECT';
+        "#,
+        )
+        .unwrap();
+
+        // bytea[] is accepted at subscribe time, text[] is not.
+        let oid = |signature: &str| {
+            Spi::get_one_with_args::<pgrx::pg_sys::Oid>(
+                "SELECT $1::regprocedure::oid",
+                &[signature.into()],
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(
+            resolve_bytea_name(oid("public.pgnats_array_callback(bytea[])")).unwrap(),
+            Some("public.pgnats_array_callback".into())
+        );
+        assert!(resolve_bytea_name(oid("public.pgnats_text_array_callback(text[])")).is_err());
+
+        let callback = "public.pgnats_array_callback";
+        assert!(run_in_subtransaction(|| callback_takes_array(callback)).unwrap());
+
+        // Several payloads in one call, in order.
+        let payloads: Vec<Arc<[u8]>> = ["a", "b", "c"]
+            .iter()
+            .map(|p| Arc::from(p.as_bytes()))
+            .collect();
+        run_in_subtransaction(|| call_function_array(callback, &payloads)).unwrap();
+        // One message: a one-element array.
+        run_in_subtransaction(|| call_function(callback, b"d")).unwrap();
+        // A failing call undoes all of its own rows, and only those.
+        let failing: Vec<Arc<[u8]>> = ["e", "bad"]
+            .iter()
+            .map(|p| Arc::from(p.as_bytes()))
+            .collect();
+        assert!(run_in_subtransaction(|| call_function_array(callback, &failing)).is_err());
+
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT string_agg(n || ':' || value, ',' ORDER BY value) FROM public.pgnats_array_result"
+            )
+            .unwrap(),
+            Some("3:a,3:b,3:c,1:d".into())
+        );
+
+        // A bytea callback is not an array callback, and is not called with one.
+        Spi::run(
+            "CREATE FUNCTION public.pgnats_one_callback(b bytea) RETURNS void LANGUAGE sql AS 'SELECT'",
+        )
+        .unwrap();
+        assert!(
+            !run_in_subtransaction(|| callback_takes_array("public.pgnats_one_callback")).unwrap()
+        );
+        assert!(run_in_subtransaction(|| call_function_array(
+            "public.pgnats_one_callback",
+            &payloads
+        ))
+        .is_err());
+    }
+
+    #[pg_test]
     fn test_subscription_batch_size_guc() {
         assert_eq!(
             Spi::get_one::<String>("SHOW pgnats.subscription_batch_size").unwrap(),
